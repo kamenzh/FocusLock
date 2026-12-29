@@ -7,6 +7,7 @@ public interface IDialogService
 {
     bool ConfirmLock(LockStatus status, int minutes, bool immediate);
     bool ConfirmUnlock(string targetDisplay);
+    bool ConfirmRevokeFamilyMember(string displayName, string role);
 }
 
 public sealed class WpfDialogService(Func<Window?> ownerProvider) : IDialogService
@@ -32,5 +33,21 @@ public sealed class WpfDialogService(Func<Window?> ownerProvider) : IDialogServi
         if (owner is not null)
             dialog.Owner = owner;
         return dialog.ShowDialog() == true;
+    }
+
+    public bool ConfirmRevokeFamilyMember(string displayName, string role)
+    {
+        var safeName = string.IsNullOrWhiteSpace(displayName) ? "this family member" : displayName.Trim();
+        var safeRole = string.IsNullOrWhiteSpace(role) ? "Member" : role.Trim();
+        var message =
+            $"Revoke access for '{safeName}' ({safeRole})?\n\n" +
+            "Their paired phone or device will immediately lose access to this PC until a new QR invite is issued.";
+
+        var owner = ownerProvider();
+        var result = owner is not null
+            ? MessageBox.Show(owner, message, "Confirm Family Member Revocation", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+            : MessageBox.Show(message, "Confirm Family Member Revocation", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+
+        return result == MessageBoxResult.Yes;
     }
 }
