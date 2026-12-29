@@ -6,7 +6,7 @@ public static class WebAppAssets
 {
   "name": "FocusLock",
   "short_name": "FocusLock",
-  "description": "Secure remote FocusLock parental control console",
+  "description": "Secure remote FocusLock family parental control console",
   "start_url": "/app",
   "scope": "/app",
   "display": "standalone",
@@ -52,7 +52,7 @@ public static class WebAppAssets
 """;
 
     public const string ServiceWorkerJs = """
-const CACHE_NAME = 'focuslock-shell-v1';
+const CACHE_NAME = 'focuslock-shell-v2';
 const SHELL_ASSETS = ['/app', '/app/manifest.json', '/app/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -77,8 +77,13 @@ self.addEventListener('fetch', (event) => {
   }
 
   const url = new URL(event.request.url);
-  // Never intercept or cache any /api/* requests or cross-origin traffic.
-  if (url.origin !== self.location.origin || url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+  // Never intercept or cache any /api/* requests, certificate downloads, or cross-origin traffic.
+  if (
+    url.origin !== self.location.origin ||
+    url.pathname === '/api' ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname === '/app/ca.cer'
+  ) {
     return;
   }
 
@@ -86,16 +91,18 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Never store query strings (such as one-time ?pair=... codes) in the service worker cache.
+  const cacheKey = url.pathname;
   event.respondWith(
     fetch(event.request)
       .then((response) => {
-        if (response && response.ok) {
+        if (response && response.ok && !url.search) {
           const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
         }
         return response;
       })
-      .catch(() => caches.match(event.request))
+      .catch(() => caches.match(cacheKey))
   );
 });
 """;
@@ -109,9 +116,11 @@ self.addEventListener('fetch', (event) => {
   <meta name="theme-color" content="#0F172A">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>FocusLock Console</title>
+  <meta name="apple-mobile-web-app-title" content="FocusLock">
+  <title>FocusLock Family Console</title>
   <link rel="manifest" href="/app/manifest.json">
   <link rel="icon" type="image/svg+xml" href="/app/icon.svg">
+  <link rel="apple-touch-icon" href="/app/icon.svg">
   <style>
     :root {
       --bg: #0B1120;
@@ -179,8 +188,16 @@ self.addEventListener('fetch', (event) => {
       padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom, 0px) + 12px);
     }
 
+    body.signed-out {
+      padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+    }
+
     @media (min-width: 768px) {
       body { padding-bottom: 32px; }
+    }
+
+    button, a.btn {
+      touch-action: manipulation;
     }
 
     .topbar {
@@ -191,16 +208,17 @@ self.addEventListener('fetch', (event) => {
       backdrop-filter: blur(14px);
       -webkit-backdrop-filter: blur(14px);
       border-bottom: 1px solid var(--border);
+      padding-top: env(safe-area-inset-top, 0px);
     }
 
     .topbar-inner {
       max-width: 960px;
       margin: 0 auto;
-      padding: 12px 16px;
+      padding: 10px 14px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       flex-wrap: wrap;
     }
 
@@ -231,7 +249,7 @@ self.addEventListener('fetch', (event) => {
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 190px;
+      max-width: 175px;
     }
 
     .desktop-nav {
@@ -245,7 +263,7 @@ self.addEventListener('fetch', (event) => {
 
     @media (min-width: 768px) {
       .desktop-nav { display: flex; }
-      .brand-sub { max-width: 260px; }
+      .brand-sub { max-width: 240px; }
     }
 
     .nav-btn {
@@ -271,8 +289,47 @@ self.addEventListener('fetch', (event) => {
     .topbar-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
     }
+
+    .identity-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      font-size: 0.76rem;
+      font-weight: 700;
+      background: var(--accent-soft);
+      border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+      color: var(--text);
+      max-width: 190px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .identity-badge .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .identity-badge.role-parent {
+      background: var(--success-soft);
+      border-color: color-mix(in srgb, var(--success) 40%, transparent);
+    }
+    .identity-badge.role-parent .dot { background: var(--success); }
+
+    .identity-badge.role-locker {
+      background: var(--warn-soft);
+      border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+    }
+    .identity-badge.role-locker .dot { background: var(--warn); }
 
     .icon-btn {
       appearance: none;
@@ -280,20 +337,20 @@ self.addEventListener('fetch', (event) => {
       background: var(--surface-2);
       color: var(--text);
       border-radius: 10px;
-      padding: 7px 11px;
+      padding: 7px 10px;
       font: inherit;
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       transition: background 0.16s ease, border-color 0.16s ease;
     }
 
     .icon-btn:hover { background: var(--surface-hover); }
-    .icon-btn.key-ready { border-color: color-mix(in srgb, var(--success) 50%, var(--border)); color: var(--success); }
-    .icon-btn.key-missing { border-color: color-mix(in srgb, var(--warn) 60%, var(--border)); color: var(--warn); }
+    .icon-btn.danger-tint { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); color: var(--danger); }
+    .icon-btn.accent-tint { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent); }
 
     .container {
       width: 100%;
@@ -341,19 +398,28 @@ self.addEventListener('fetch', (event) => {
     .banner {
       border-radius: var(--radius-sm);
       padding: 12px 14px;
-      font-size: 0.86rem;
+      font-size: 0.85rem;
       line-height: 1.45;
       border: 1px solid var(--border);
       display: flex;
-      align-items: flex-start;
+      align-items: center;
       justify-content: space-between;
       gap: 12px;
+      flex-wrap: wrap;
     }
 
     .banner.warn { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 45%, transparent); color: var(--text); }
     .banner.danger { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 45%, transparent); color: var(--text); }
     .banner.info { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 45%, transparent); color: var(--text); }
+    .dashboard-shell { display: flex; flex-direction: column; gap: 16px; }
     .hidden { display: none !important; }
+
+    .install-banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
 
     .grid-2 {
       display: grid;
@@ -379,6 +445,7 @@ self.addEventListener('fetch', (event) => {
       justify-content: space-between;
       gap: 10px;
       margin-bottom: 14px;
+      flex-wrap: wrap;
     }
 
     .card-title {
@@ -392,6 +459,111 @@ self.addEventListener('fetch', (event) => {
       font-size: 0.8rem;
       color: var(--text-muted);
       margin: 2px 0 0;
+    }
+
+    /* Onboarding / Pair This Phone Card */
+    .onboarding-wrap {
+      max-width: 480px;
+      width: 100%;
+      margin: 12px auto;
+    }
+
+    .onboarding-hero {
+      text-align: center;
+      margin-bottom: 18px;
+    }
+
+    .onboarding-hero img {
+      width: 64px;
+      height: 64px;
+      border-radius: 16px;
+      margin-bottom: 10px;
+      box-shadow: 0 8px 24px var(--accent-glow);
+    }
+
+    .onboarding-hero h1 {
+      margin: 0 0 6px;
+      font-size: 1.35rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    .onboarding-hero p {
+      margin: 0;
+      font-size: 0.88rem;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+
+    .segmented {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 4px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 16px;
+    }
+
+    .seg-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font: inherit;
+      font-size: 0.84rem;
+      font-weight: 700;
+      padding: 10px 8px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: background 0.16s ease, color 0.16s ease;
+    }
+
+    .seg-btn.active {
+      background: var(--accent);
+      color: #FFFFFF;
+    }
+
+    .pair-code-input {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+      font-size: 1.35rem !important;
+      font-weight: 800 !important;
+      letter-spacing: 0.14em;
+      text-align: center;
+      text-transform: uppercase;
+      padding: 14px 12px !important;
+    }
+
+    .inline-msg {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 0.83rem;
+      line-height: 1.4;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+
+    .inline-msg.err {
+      background: var(--danger-soft);
+      border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+    }
+
+    .inline-msg.ok {
+      background: var(--success-soft);
+      border-color: color-mix(in srgb, var(--success) 45%, transparent);
+    }
+
+    .onboarding-footer {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      align-items: center;
+      text-align: center;
     }
 
     .ring-wrap {
@@ -482,9 +654,11 @@ self.addEventListener('fetch', (event) => {
       font: inherit;
       font-size: 0.88rem;
       font-weight: 600;
-      padding: 10px 14px;
+      padding: 11px 14px;
+      min-height: 44px;
       border-radius: 11px;
       cursor: pointer;
+      text-decoration: none;
       transition: transform 0.08s ease, background 0.16s ease, border-color 0.16s ease, opacity 0.16s ease;
       display: inline-flex;
       align-items: center;
@@ -501,7 +675,8 @@ self.addEventListener('fetch', (event) => {
     .btn.danger:hover:not(:disabled) { filter: brightness(0.92); }
     .btn.danger-outline { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 40%, transparent); color: var(--danger); }
     .btn.success-outline { background: var(--success-soft); border-color: color-mix(in srgb, var(--success) 40%, transparent); color: var(--success); }
-    .btn.sm { padding: 7px 11px; font-size: 0.8rem; border-radius: 9px; }
+    .btn.sm { padding: 7px 11px; min-height: 34px; font-size: 0.8rem; border-radius: 9px; }
+    .btn.full { width: 100%; }
 
     .row {
       display: flex;
@@ -531,11 +706,16 @@ self.addEventListener('fetch', (event) => {
       border: 1px solid var(--border);
       color: var(--text);
       font: inherit;
-      font-size: 0.9rem;
-      padding: 9px 12px;
+      font-size: 0.92rem;
+      padding: 10px 12px;
       border-radius: 10px;
       outline: none;
       transition: border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+
+    input:disabled, select:disabled {
+      opacity: 0.62;
+      cursor: not-allowed;
     }
 
     input:focus, select:focus {
@@ -555,10 +735,11 @@ self.addEventListener('fetch', (event) => {
     }
 
     .checkbox-row input[type="checkbox"] {
-      width: 17px;
-      height: 17px;
+      width: 18px;
+      height: 18px;
       accent-color: var(--accent);
       cursor: pointer;
+      flex-shrink: 0;
     }
 
     .switch {
@@ -598,6 +779,7 @@ self.addEventListener('fetch', (event) => {
 
     .switch input:checked { background: var(--accent); border-color: var(--accent); }
     .switch input:checked::after { transform: translateX(20px); }
+    .switch input:disabled { opacity: 0.55; cursor: not-allowed; }
 
     .progress-bar {
       height: 11px;
@@ -629,8 +811,12 @@ self.addEventListener('fetch', (event) => {
       margin-bottom: 8px;
     }
 
+    .window-item.readonly {
+      grid-template-columns: 1.2fr 1fr 1fr;
+    }
+
     @media (max-width: 560px) {
-      .window-item {
+      .window-item, .window-item.readonly {
         grid-template-columns: 1fr 1fr;
       }
       .window-item select { grid-column: span 2; }
@@ -779,6 +965,10 @@ self.addEventListener('fetch', (event) => {
       padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
     }
 
+    .mobile-nav.cols-3 {
+      grid-template-columns: repeat(3, 1fr);
+    }
+
     @media (min-width: 768px) {
       .mobile-nav { display: none; }
     }
@@ -807,7 +997,7 @@ self.addEventListener('fetch', (event) => {
       position: fixed;
       inset: 0;
       z-index: 60;
-      background: rgba(2, 6, 23, 0.72);
+      background: rgba(2, 6, 23, 0.74);
       backdrop-filter: blur(6px);
       display: flex;
       align-items: center;
@@ -817,7 +1007,9 @@ self.addEventListener('fetch', (event) => {
 
     .modal {
       width: 100%;
-      max-width: 440px;
+      max-width: 480px;
+      max-height: 88dvh;
+      overflow-y: auto;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 18px;
@@ -825,12 +1017,66 @@ self.addEventListener('fetch', (event) => {
       box-shadow: var(--shadow);
     }
 
-    .modal h3 { margin: 0 0 8px; font-size: 1.05rem; }
-    .modal p { margin: 0 0 14px; font-size: 0.85rem; color: var(--text-muted); line-height: 1.5; }
+    .modal h3 { margin: 0 0 8px; font-size: 1.08rem; }
+    .modal p { margin: 0 0 12px; font-size: 0.85rem; color: var(--text-muted); line-height: 1.5; }
+
+    .install-step {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+
+    .install-step-head {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      margin-bottom: 8px;
+    }
+
+    .step-num {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #FFFFFF;
+      font-size: 0.78rem;
+      font-weight: 800;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .install-step h4 {
+      margin: 0;
+      font-size: 0.92rem;
+      font-weight: 700;
+    }
+
+    .platform-box {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-top: 8px;
+      font-size: 0.82rem;
+      line-height: 1.48;
+      color: var(--text-muted);
+    }
+
+    .platform-box.highlighted {
+      border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+      background: var(--accent-soft);
+      color: var(--text);
+    }
+
+    .platform-box strong { color: var(--text); }
 
     .toast-wrap {
       position: fixed;
-      top: 72px;
+      top: calc(68px + env(safe-area-inset-top, 0px));
       right: 16px;
       z-index: 80;
       display: flex;
@@ -851,6 +1097,7 @@ self.addEventListener('fetch', (event) => {
     }
 
     .toast.ok { border-color: var(--success); }
+    .toast.warn { border-color: var(--warn); }
     .toast.err { border-color: var(--danger); }
 
     .empty-state {
@@ -865,20 +1112,27 @@ self.addEventListener('fetch', (event) => {
       background: var(--border);
       margin: 14px 0;
     }
+
+    .role-note {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      text-align: center;
+      margin-top: 4px;
+    }
   </style>
 </head>
-<body>
+<body class="signed-out">
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
         <img class="brand-icon" src="/app/icon.svg" alt="FocusLock">
         <div>
           <div class="brand-title">FocusLock</div>
-          <div class="brand-sub" id="brandSub">Remote Console</div>
+          <div class="brand-sub" id="brandSub">Family Phone App</div>
         </div>
       </div>
 
-      <nav class="desktop-nav" aria-label="Primary navigation">
+      <nav class="desktop-nav hidden" id="desktopNav" aria-label="Primary navigation">
         <button class="nav-btn active" data-tab="control" type="button">Control</button>
         <button class="nav-btn" data-tab="schedule" type="button">Schedule</button>
         <button class="nav-btn" data-tab="quota" type="button">Quota</button>
@@ -886,254 +1140,354 @@ self.addEventListener('fetch', (event) => {
       </nav>
 
       <div class="topbar-actions">
-        <button class="icon-btn key-missing" id="openKeyBtn" type="button" title="Configure HMAC shared key">Key</button>
-        <button class="icon-btn" id="themeBtn" type="button" title="Toggle light or dark theme">Theme</button>
+        <span class="identity-badge hidden" id="identityBadge" title="Signed-in family member">
+          <span class="dot"></span>
+          <span id="identityText">Administrator</span>
+        </span>
+        <button class="icon-btn accent-tint" id="openInstallBtn" type="button" title="Install FocusLock on your phone">Install</button>
+        <button class="icon-btn danger-tint hidden" id="signOutBtn" type="button" title="Sign out and forget key on this phone">Sign Out</button>
+        <button class="icon-btn" id="themeBtn" type="button" title="Toggle light or dark theme">Light</button>
       </div>
     </div>
   </header>
 
   <main class="container">
-    <div class="status-strip">
-      <span class="pill" id="connPill"><span class="dot"></span><span id="connText">Key Required</span></span>
-      <span class="pill" id="statePill"><span class="dot"></span><span id="stateText">UNKNOWN</span></span>
-      <span class="pill accent" id="modePill">Timer Only</span>
-      <span class="pill hidden" id="lanPill">LAN mTLS</span>
-    </div>
-
     <div class="banner danger hidden" id="cryptoBanner">
       <span><strong>Web Crypto API unavailable.</strong> Open FocusLock over HTTPS (or localhost) so HMAC-SHA256 request signing and response verification can run.</span>
     </div>
 
-    <div class="banner warn hidden" id="graceBanner">
-      <span id="graceBannerText">Grace warning active.</span>
+    <div class="banner info hidden" id="installBanner">
+      <span><strong>Install on your phone:</strong> Add FocusLock to your Home Screen for full-screen native access.</span>
+      <div class="install-banner-actions">
+        <button class="btn primary sm" id="bannerInstallBtn" type="button">Install Guide</button>
+        <button class="btn sm" id="dismissInstallBannerBtn" type="button" aria-label="Dismiss install banner">Dismiss</button>
+      </div>
     </div>
 
-    <div class="banner danger hidden" id="recoveryBanner">
-      <span id="recoveryBannerText">Recovery required.</span>
-    </div>
-
-    <div class="banner info hidden" id="keyBanner">
-      <span>Set your FocusLock 256-bit shared secret (stored only in this tab's sessionStorage) to sign commands and verify responses.</span>
-      <button class="btn primary sm" id="bannerKeyBtn" type="button">Set Key</button>
-    </div>
-
-    <!-- TAB 1: CONTROL -->
-    <section id="tab-control">
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Lock Status</h2>
-              <p class="card-sub" id="statusSubtitle">Waiting for service status</p>
-            </div>
-            <button class="btn sm" id="refreshStatusBtn" type="button">Refresh</button>
-          </div>
-
-          <div class="ring-wrap">
-            <svg class="ring-svg" viewBox="0 0 220 220" aria-hidden="true">
-              <circle class="ring-track" cx="110" cy="110" r="96"></circle>
-              <circle class="ring-progress unlocked" id="ringProgress" cx="110" cy="110" r="96" stroke-dasharray="603.19" stroke-dashoffset="0"></circle>
-            </svg>
-            <div class="ring-center">
-              <div class="ring-state" id="ringState">UNLOCKED</div>
-              <div class="ring-time" id="ringTime">00:00:00</div>
-              <div class="ring-meta" id="ringMeta">No active lock</div>
-            </div>
-          </div>
-
-          <div class="restrictions-row" id="restrictionsRow"></div>
-
-          <div class="divider"></div>
-
-          <div id="lockedActions" class="hidden">
-            <div class="row" style="justify-content:center; margin-bottom:10px;">
-              <button class="btn" id="extend15Btn" type="button">+15m Extend</button>
-              <button class="btn" id="extend30Btn" type="button">+30m Extend</button>
-              <button class="btn danger-outline" id="earlyUnlockBtn" type="button">Early Unlock</button>
-            </div>
-          </div>
-
-          <div id="dailyQuotaCard" class="hidden">
-            <div class="card-header" style="margin-bottom:4px;">
-              <div>
-                <div style="font-size:0.86rem; font-weight:700;">Today's Daily Quota</div>
-                <div class="card-sub" id="quotaTodayMeta">0m used</div>
-              </div>
-              <span class="pill" id="quotaTodayPill">Active</span>
-            </div>
-            <div class="progress-bar">
-              <div class="progress-fill" id="quotaTodayBar" style="width:0%;"></div>
-            </div>
-            <div class="row" style="justify-content:space-between;">
-              <span class="card-sub" id="quotaRemainText">Remaining: --</span>
-              <div class="row">
-                <button class="btn sm success-outline" id="bonus15Btn" type="button">+15m Bonus</button>
-                <button class="btn sm success-outline" id="bonus30Btn" type="button">+30m Bonus</button>
-              </div>
-            </div>
-          </div>
+    <!-- ONBOARDING: PAIR THIS PHONE (shown when not signed in) -->
+    <section id="onboardingSection" class="onboarding-wrap">
+      <div class="card">
+        <div class="onboarding-hero">
+          <img src="/app/icon.svg" alt="FocusLock">
+          <h1>Pair This Phone</h1>
+          <p>Sign in with a one-time Family Code from FocusLock Controller, or use the Admin Master Key.</p>
         </div>
 
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Start Lock</h2>
-              <p class="card-sub">Choose a preset or enter custom duration (1–720 min)</p>
-            </div>
+        <div class="segmented" role="tablist" aria-label="Sign-in method">
+          <button class="seg-btn active" id="segPairBtn" type="button" role="tab" aria-selected="true" aria-controls="onboardTabPair">Pair with Family Code</button>
+          <button class="seg-btn" id="segAdminBtn" type="button" role="tab" aria-selected="false" aria-controls="onboardTabAdmin">Admin Master Key</button>
+        </div>
+
+        <!-- Tab 1 (default): Family Code Pairing -->
+        <div id="onboardTabPair" role="tabpanel">
+          <div class="field">
+            <label for="pairCodeInput">One-Time Family Pairing Code</label>
+            <input
+              type="text"
+              id="pairCodeInput"
+              class="pair-code-input"
+              autocomplete="one-time-code"
+              autocapitalize="characters"
+              spellcheck="false"
+              maxlength="24"
+              placeholder="FL-XXXX-XXXX">
           </div>
 
-          <div class="preset-grid">
-            <button class="btn primary preset-btn" data-mins="15" type="button">15m</button>
-            <button class="btn primary preset-btn" data-mins="30" type="button">30m</button>
-            <button class="btn primary preset-btn" data-mins="60" type="button">1h</button>
-            <button class="btn primary preset-btn" data-mins="120" type="button">2h</button>
-          </div>
+          <label class="checkbox-row" style="margin-bottom:14px;">
+            <input type="checkbox" id="rememberPhoneChk" checked>
+            <span><strong>Remember on this phone</strong> — stay signed in when reopened from your Home Screen</span>
+          </label>
 
-          <div class="row">
-            <div class="field" style="margin-bottom:0;">
-              <label for="customMinutes">Custom Minutes</label>
-              <input id="customMinutes" type="number" min="1" max="720" value="45" inputmode="numeric">
-            </div>
-            <button class="btn primary" id="customLockBtn" type="button" style="align-self:flex-end; height:40px;">Lock Now</button>
+          <button class="btn primary full" id="pairPhoneBtn" type="button">Pair Phone</button>
+          <div class="inline-msg hidden" id="pairStatusMsg"></div>
+          <p class="card-sub" style="text-align:center; margin-top:12px;">
+            Tip: Scanning a FocusLock QR code pairs this phone automatically in 1 tap.
+          </p>
+        </div>
+
+        <!-- Tab 2: Legacy Admin Master Key -->
+        <div id="onboardTabAdmin" class="hidden" role="tabpanel">
+          <div class="field">
+            <label for="adminKeyInput">Base64 Admin Master Key (32 bytes)</label>
+            <input
+              type="password"
+              id="adminKeyInput"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="44-character Base64 key...">
           </div>
 
           <label class="checkbox-row">
-            <input type="checkbox" id="skipGraceChk">
-            <span>Skip grace warning (lock immediately)</span>
+            <input type="checkbox" id="revealAdminKeyChk">
+            <span>Show key while typing</span>
           </label>
 
-          <div class="divider"></div>
-          <div class="card-sub" id="enforcementNote">
-            All commands are signed with Web Crypto HMAC-SHA256 and every server response signature is verified before display.
-          </div>
+          <label class="checkbox-row" style="margin-bottom:14px;">
+            <input type="checkbox" id="rememberAdminChk">
+            <span>Remember on this phone (otherwise stored only in sessionStorage for this tab)</span>
+          </label>
+
+          <button class="btn primary full" id="adminSignInBtn" type="button">Sign In as Administrator</button>
+          <div class="inline-msg hidden" id="adminStatusMsg"></div>
+        </div>
+
+        <div class="onboarding-footer">
+          <span class="card-sub">Setting up a family iPhone or Android for the first time?</span>
+          <button class="btn sm" id="onboardingInstallBtn" type="button">Phone Setup &amp; CA Certificate (/app/ca.cer)</button>
         </div>
       </div>
     </section>
 
-    <!-- TAB 2: SCHEDULE -->
-    <section id="tab-schedule" class="hidden">
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">Weekly Restricted Schedule</h2>
-            <p class="card-sub">Automatically enforce lock windows on selected days</p>
-          </div>
-          <button class="btn sm" id="reloadScheduleBtn" type="button">Reload</button>
-        </div>
-
-        <div class="row" style="justify-content:space-between; margin-bottom:14px;">
-          <label class="switch">
-            <input type="checkbox" id="scheduleEnabledChk">
-            <span>Schedule Enforcement Enabled</span>
-          </label>
-          <div class="field" style="max-width:260px; margin-bottom:0;">
-            <label for="scheduleTzInput">Time Zone ID</label>
-            <input type="text" id="scheduleTzInput" placeholder="UTC">
-          </div>
-        </div>
-
-        <div id="scheduleWindowsList"></div>
-
-        <div class="row" style="justify-content:space-between; margin-top:12px;">
-          <button class="btn" id="addWindowBtn" type="button">+ Add Window</button>
-          <button class="btn primary" id="saveScheduleBtn" type="button">Save Schedule</button>
-        </div>
+    <!-- AUTHENTICATED CONSOLE -->
+    <div id="dashboardShell" class="dashboard-shell hidden">
+      <div class="status-strip">
+        <span class="pill" id="connPill"><span class="dot"></span><span id="connText">Connecting</span></span>
+        <span class="pill" id="statePill"><span class="dot"></span><span id="stateText">UNKNOWN</span></span>
+        <span class="pill accent" id="modePill">Timer Only</span>
+        <span class="pill hidden" id="lanPill">LAN mTLS</span>
       </div>
-    </section>
 
-    <!-- TAB 3: QUOTA -->
-    <section id="tab-quota" class="hidden">
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Daily Quota Limits</h2>
-              <p class="card-sub">Configure daily screen time allowance</p>
+      <div class="banner warn hidden" id="graceBanner">
+        <span id="graceBannerText">Grace warning active.</span>
+      </div>
+
+      <div class="banner danger hidden" id="recoveryBanner">
+        <span id="recoveryBannerText">Recovery required.</span>
+      </div>
+
+      <!-- TAB 1: CONTROL -->
+      <section id="tab-control">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Lock Status</h2>
+                <p class="card-sub" id="statusSubtitle">Waiting for service status</p>
+              </div>
+              <button class="btn sm" id="refreshStatusBtn" type="button">Refresh</button>
             </div>
-            <button class="btn sm" id="reloadQuotaBtn" type="button">Reload</button>
-          </div>
 
-          <div style="margin-bottom:14px;">
-            <label class="switch">
-              <input type="checkbox" id="quotaEnabledChk">
-              <span>Daily Quota Enabled</span>
-            </label>
-          </div>
-
-          <div class="row">
-            <div class="field">
-              <label for="weekdayLimitInput">Weekday Limit (min)</label>
-              <input type="number" id="weekdayLimitInput" min="1" max="1440" value="120" inputmode="numeric">
+            <div class="ring-wrap">
+              <svg class="ring-svg" viewBox="0 0 220 220" aria-hidden="true">
+                <circle class="ring-track" cx="110" cy="110" r="96"></circle>
+                <circle class="ring-progress unlocked" id="ringProgress" cx="110" cy="110" r="96" stroke-dasharray="603.19" stroke-dashoffset="0"></circle>
+              </svg>
+              <div class="ring-center">
+                <div class="ring-state" id="ringState">UNLOCKED</div>
+                <div class="ring-time" id="ringTime">00:00:00</div>
+                <div class="ring-meta" id="ringMeta">No active lock</div>
+              </div>
             </div>
-            <div class="field">
-              <label for="weekendLimitInput">Weekend Limit (min)</label>
-              <input type="number" id="weekendLimitInput" min="1" max="1440" value="240" inputmode="numeric">
+
+            <div class="restrictions-row" id="restrictionsRow"></div>
+
+            <div class="divider"></div>
+
+            <div id="lockedActions" class="hidden">
+              <div class="row" style="justify-content:center; margin-bottom:8px;">
+                <button class="btn" id="extend15Btn" type="button">+15m Extend</button>
+                <button class="btn" id="extend30Btn" type="button">+30m Extend</button>
+                <button class="btn danger-outline" id="earlyUnlockBtn" type="button">Early Unlock</button>
+              </div>
+              <div class="role-note hidden" id="lockerUnlockHint">Early unlock requires Parent or Admin role.</div>
+            </div>
+
+            <div id="dailyQuotaCard" class="hidden">
+              <div class="card-header" style="margin-bottom:4px;">
+                <div>
+                  <div style="font-size:0.86rem; font-weight:700;">Today's Daily Quota</div>
+                  <div class="card-sub" id="quotaTodayMeta">0m used</div>
+                </div>
+                <span class="pill" id="quotaTodayPill">Active</span>
+              </div>
+              <div class="progress-bar">
+                <div class="progress-fill" id="quotaTodayBar" style="width:0%;"></div>
+              </div>
+              <div class="row" style="justify-content:space-between;">
+                <span class="card-sub" id="quotaRemainText">Remaining: --</span>
+                <div class="row" id="controlBonusRow">
+                  <button class="btn sm success-outline" id="bonus15Btn" type="button">+15m Bonus</button>
+                  <button class="btn sm success-outline" id="bonus30Btn" type="button">+30m Bonus</button>
+                </div>
+              </div>
             </div>
           </div>
 
-          <div class="field">
-            <label for="quotaTzInput">Time Zone ID</label>
-            <input type="text" id="quotaTzInput" placeholder="UTC">
-          </div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Start Lock</h2>
+                <p class="card-sub">Choose a preset or enter custom duration (1–720 min)</p>
+              </div>
+            </div>
 
-          <div class="row" style="justify-content:space-between;">
+            <div class="preset-grid">
+              <button class="btn primary preset-btn" data-mins="15" type="button">15m</button>
+              <button class="btn primary preset-btn" data-mins="30" type="button">30m</button>
+              <button class="btn primary preset-btn" data-mins="60" type="button">1h</button>
+              <button class="btn primary preset-btn" data-mins="120" type="button">2h</button>
+            </div>
+
             <div class="row">
-              <button class="btn sm success-outline" id="quotaTabBonus15" type="button">+15m Bonus</button>
-              <button class="btn sm success-outline" id="quotaTabBonus30" type="button">+30m Bonus</button>
+              <div class="field" style="margin-bottom:0;">
+                <label for="customMinutes">Custom Minutes</label>
+                <input id="customMinutes" type="number" min="1" max="720" value="45" inputmode="numeric">
+              </div>
+              <button class="btn primary" id="customLockBtn" type="button" style="align-self:flex-end;">Lock Now</button>
             </div>
-            <button class="btn primary" id="saveQuotaBtn" type="button">Save Quota</button>
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="skipGraceChk">
+              <span>Skip grace warning (lock immediately)</span>
+            </label>
+
+            <div class="divider"></div>
+            <div class="card-sub" id="enforcementNote">
+              All commands are signed with Web Crypto HMAC-SHA256 and every server response signature is verified before display.
+            </div>
           </div>
         </div>
+      </section>
 
+      <!-- TAB 2: SCHEDULE -->
+      <section id="tab-schedule" class="hidden">
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">7-Day Usage History</h2>
-              <p class="card-sub">Minutes used relative to daily limit + bonus</p>
+              <h2 class="card-title">Weekly Restricted Schedule</h2>
+              <p class="card-sub">Automatically enforce lock windows on selected days</p>
+            </div>
+            <div class="row">
+              <span class="pill warn hidden" id="scheduleReadOnlyBadge">Read-Only</span>
+              <button class="btn sm" id="reloadScheduleBtn" type="button">Reload</button>
             </div>
           </div>
-          <div class="chart-bars" id="quotaHistoryChart">
-            <div class="empty-state" style="grid-column:span 7;">No usage history loaded yet.</div>
+
+          <div class="banner info hidden" id="scheduleReadOnlyBanner" style="margin-bottom:14px;">
+            <span>Weekly schedule editing requires the <strong>Admin</strong> role. You can view the current windows below.</span>
+          </div>
+
+          <div class="row" style="justify-content:space-between; margin-bottom:14px;">
+            <label class="switch">
+              <input type="checkbox" id="scheduleEnabledChk">
+              <span>Schedule Enforcement Enabled</span>
+            </label>
+            <div class="field" style="max-width:260px; margin-bottom:0;">
+              <label for="scheduleTzInput">Time Zone ID</label>
+              <input type="text" id="scheduleTzInput" placeholder="UTC">
+            </div>
+          </div>
+
+          <div id="scheduleWindowsList"></div>
+
+          <div class="row" id="scheduleEditActions" style="justify-content:space-between; margin-top:12px;">
+            <button class="btn" id="addWindowBtn" type="button">+ Add Window</button>
+            <button class="btn primary" id="saveScheduleBtn" type="button">Save Schedule</button>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- TAB 4: AUDIT -->
-    <section id="tab-audit" class="hidden">
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">Security Audit Trail</h2>
-            <p class="card-sub">Tamper-evident hash-chained service events</p>
+      <!-- TAB 3: QUOTA -->
+      <section id="tab-quota" class="hidden">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Daily Quota Limits</h2>
+                <p class="card-sub">Configure daily screen time allowance</p>
+              </div>
+              <div class="row">
+                <span class="pill warn hidden" id="quotaReadOnlyBadge">Read-Only</span>
+                <button class="btn sm" id="reloadQuotaBtn" type="button">Reload</button>
+              </div>
+            </div>
+
+            <div class="banner info hidden" id="quotaReadOnlyBanner" style="margin-bottom:14px;">
+              <span id="quotaReadOnlyText">Quota settings are read-only for your role.</span>
+            </div>
+
+            <div style="margin-bottom:14px;">
+              <label class="switch">
+                <input type="checkbox" id="quotaEnabledChk">
+                <span>Daily Quota Enabled</span>
+              </label>
+            </div>
+
+            <div class="row">
+              <div class="field">
+                <label for="weekdayLimitInput">Weekday Limit (min)</label>
+                <input type="number" id="weekdayLimitInput" min="1" max="1440" value="120" inputmode="numeric">
+              </div>
+              <div class="field">
+                <label for="weekendLimitInput">Weekend Limit (min)</label>
+                <input type="number" id="weekendLimitInput" min="1" max="1440" value="240" inputmode="numeric">
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="quotaTzInput">Time Zone ID</label>
+              <input type="text" id="quotaTzInput" placeholder="UTC">
+            </div>
+
+            <div class="row" style="justify-content:space-between;">
+              <div class="row" id="quotaTabBonusRow">
+                <button class="btn sm success-outline" id="quotaTabBonus15" type="button">+15m Bonus</button>
+                <button class="btn sm success-outline" id="quotaTabBonus30" type="button">+30m Bonus</button>
+              </div>
+              <button class="btn primary" id="saveQuotaBtn" type="button">Save Quota</button>
+            </div>
           </div>
-          <div class="row">
-            <span class="pill" id="chainBadge">Chain Status</span>
-            <button class="btn sm" id="reloadAuditBtn" type="button">Refresh</button>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">7-Day Usage History</h2>
+                <p class="card-sub">Minutes used relative to daily limit + bonus</p>
+              </div>
+            </div>
+            <div class="chart-bars" id="quotaHistoryChart">
+              <div class="empty-state" style="grid-column:span 7;">No usage history loaded yet.</div>
+            </div>
           </div>
         </div>
+      </section>
 
-        <div class="filter-chips" id="auditFilterChips">
-          <button class="chip active" data-filter="all" type="button">All</button>
-          <button class="chip" data-filter="lock" type="button">Lock</button>
-          <button class="chip" data-filter="unlock" type="button">Unlock</button>
-          <button class="chip" data-filter="auth" type="button">Auth / Security</button>
-          <button class="chip" data-filter="account" type="button">Account</button>
-          <button class="chip" data-filter="policy" type="button">Policy / Quota</button>
-        </div>
+      <!-- TAB 4: AUDIT -->
+      <section id="tab-audit" class="hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Security Audit Trail</h2>
+              <p class="card-sub">Tamper-evident hash-chained service events</p>
+            </div>
+            <div class="row">
+              <span class="pill" id="chainBadge">Chain Status</span>
+              <button class="btn sm" id="reloadAuditBtn" type="button">Refresh</button>
+            </div>
+          </div>
 
-        <div class="field" style="margin-bottom:12px;">
-          <input type="text" id="auditSearchInput" placeholder="Filter events or reason codes...">
-        </div>
+          <div class="filter-chips" id="auditFilterChips">
+            <button class="chip active" data-filter="all" type="button">All</button>
+            <button class="chip" data-filter="lock" type="button">Lock</button>
+            <button class="chip" data-filter="unlock" type="button">Unlock</button>
+            <button class="chip" data-filter="auth" type="button">Auth / Security</button>
+            <button class="chip" data-filter="account" type="button">Account</button>
+            <button class="chip" data-filter="policy" type="button">Policy / Quota</button>
+          </div>
 
-        <div class="audit-list" id="auditList">
-          <div class="empty-state">No audit entries loaded yet.</div>
+          <div class="field" style="margin-bottom:12px;">
+            <input type="text" id="auditSearchInput" placeholder="Filter events or reason codes...">
+          </div>
+
+          <div class="audit-list" id="auditList">
+            <div class="empty-state">No audit entries loaded yet.</div>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
   </main>
 
-  <nav class="mobile-nav" aria-label="Mobile navigation">
+  <nav class="mobile-nav hidden" id="mobileNav" aria-label="Mobile navigation">
     <button class="mobile-nav-btn active" data-tab="control" type="button">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
       <span>Control</span>
@@ -1152,25 +1506,54 @@ self.addEventListener('fetch', (event) => {
     </button>
   </nav>
 
-  <!-- Key Modal -->
-  <div class="modal-backdrop hidden" id="keyModal" role="dialog" aria-modal="true" aria-labelledby="keyModalTitle">
+  <!-- Install on Phone & CA Setup Modal -->
+  <div class="modal-backdrop hidden" id="installModal" role="dialog" aria-modal="true" aria-labelledby="installModalTitle">
     <div class="modal">
-      <h3 id="keyModalTitle">Shared Secret Setup</h3>
-      <p>Paste the Base64-encoded 32-byte FocusLock shared secret. It is kept only in <code>sessionStorage</code> and cleared automatically when you close this tab.</p>
-      <div class="field">
-        <label for="secretInput">Base64 Shared Secret (32 bytes)</label>
-        <input type="password" id="secretInput" autocomplete="off" spellcheck="false" placeholder="44-character base64 key...">
+      <div class="card-header" style="margin-bottom:8px;">
+        <h3 id="installModalTitle" style="margin:0;">Install FocusLock on Your Phone</h3>
+        <button class="btn sm" id="closeInstallBtn" type="button">Done</button>
       </div>
-      <label class="checkbox-row" style="margin-bottom:14px;">
-        <input type="checkbox" id="revealSecretChk">
-        <span>Show secret while typing</span>
-      </label>
-      <div class="row" style="justify-content:space-between;">
-        <button class="btn danger-outline" id="clearKeyBtn" type="button">Lock / Clear Key</button>
-        <div class="row">
-          <button class="btn" id="closeKeyBtn" type="button">Cancel</button>
-          <button class="btn primary" id="saveKeyBtn" type="button">Save Key</button>
+      <p>Follow these two quick steps to trust your home FocusLock server and add FocusLock as a full-screen app on your Home Screen.</p>
+
+      <div class="install-step">
+        <div class="install-step-head">
+          <span class="step-num">1</span>
+          <h4>Trust FocusLock CA Certificate (1-Tap Download)</h4>
         </div>
+        <p style="margin-bottom:10px;">Download your FocusLock private Root CA certificate so HTTPS works seamlessly without browser warnings.</p>
+        <a class="btn primary full" id="downloadCaLink" href="/app/ca.cer" download="FocusLock-CA.cer">Download FocusLock CA Certificate</a>
+        <div class="platform-box" id="caIosBox">
+          <strong>iPhone / iPad (iOS):</strong> Tap Download → <em>Allow</em> → open <em>Settings → Profile Downloaded → Install</em>, then go to <em>Settings → General → About → Certificate Trust Settings</em> and enable full trust for FocusLock CA.
+        </div>
+        <div class="platform-box" id="caAndroidBox">
+          <strong>Android:</strong> Tap Download → open <em>Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate</em> → pick <code>FocusLock-CA.cer</code>.
+        </div>
+      </div>
+
+      <div class="install-step">
+        <div class="install-step-head">
+          <span class="step-num">2</span>
+          <h4>Add to Home Screen (Native App Mode)</h4>
+        </div>
+        <button class="btn primary full hidden" id="nativeInstallPromptBtn" type="button" style="margin-bottom:10px;">Install FocusLock App Now</button>
+        <div class="platform-box" id="pwaIosBox">
+          <strong>iPhone (Safari):</strong> Tap the <strong>Share</strong> button (square with up arrow) → tap <strong>Add to Home Screen</strong> → tap <strong>Add</strong>.
+        </div>
+        <div class="platform-box" id="pwaAndroidBox">
+          <strong>Android (Chrome):</strong> Tap the <strong>Menu (⋮)</strong> button in the top-right corner → tap <strong>Install app</strong> (or <strong>Add to Home screen</strong>) → tap <strong>Install</strong>.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sign Out Confirmation Modal -->
+  <div class="modal-backdrop hidden" id="signOutModal" role="dialog" aria-modal="true" aria-labelledby="signOutModalTitle">
+    <div class="modal">
+      <h3 id="signOutModalTitle">Sign Out &amp; Forget Key</h3>
+      <p id="signOutModalText">Signing out will remove your FocusLock credentials from this phone. You will need a new Family Code or Admin Master Key to sign back in.</p>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="btn" id="cancelSignOutBtn" type="button">Cancel</button>
+        <button class="btn danger" id="confirmSignOutBtn" type="button">Sign Out &amp; Forget Key</button>
       </div>
     </div>
   </div>
@@ -1194,7 +1577,9 @@ self.addEventListener('fetch', (event) => {
       'use strict';
 
       const KEY_STORAGE = 'focuslock_shared_key';
+      const MEMBER_AUTH_STORAGE = 'focuslock_family_auth';
       const THEME_STORAGE = 'focuslock_theme';
+      const INSTALL_DISMISSED_STORAGE = 'focuslock_install_banner_dismissed';
       const RING_CIRCUMFERENCE = 2 * Math.PI * 96;
       const BASE_POLL_MS = 5000;
       const MAX_POLL_BACKOFF_MS = 60000;
@@ -1210,9 +1595,19 @@ self.addEventListener('fetch', (event) => {
         }
       }
 
+      class PermissionError extends Error {
+        constructor(message) {
+          super(message);
+          this.name = 'PermissionError';
+          this.code = 'FORBIDDEN';
+          this.isPermission = true;
+        }
+      }
+
       const state = {
         activeTab: 'control',
         cryptoKey: null,
+        auth: null, // { type: 'member'|'admin', memberId: string|null, displayName: string, role: 'Admin'|'Parent'|'Locker', machineName: string }
         status: null,
         lockTotalSeconds: 0,
         localRemainingSeconds: 0,
@@ -1225,7 +1620,8 @@ self.addEventListener('fetch', (event) => {
         pollDelayMs: BASE_POLL_MS,
         rateLimitedUntil: 0,
         lastRateLimitToastAt: 0,
-        tickHandle: null
+        tickHandle: null,
+        deferredInstallPrompt: null
       };
 
       const $ = (id) => document.getElementById(id);
@@ -1238,7 +1634,53 @@ self.addEventListener('fetch', (event) => {
         node.className = 'toast ' + kind;
         node.textContent = message;
         wrap.appendChild(node);
-        setTimeout(() => node.remove(), 4200);
+        setTimeout(() => node.remove(), 4400);
+      }
+
+      function normalizeRole(role) {
+        const r = String(role || '').trim().toLowerCase();
+        if (r === 'locker') return 'Locker';
+        if (r === 'parent') return 'Parent';
+        return 'Admin';
+      }
+
+      function getCurrentRole() {
+        return state.auth && state.auth.role ? normalizeRole(state.auth.role) : 'Admin';
+      }
+
+      function getRolePermissions(role) {
+        const normalized = normalizeRole(role);
+        if (normalized === 'Locker') {
+          return {
+            canLock: true,
+            canExtend: true,
+            canUnlock: false,
+            canBonus: false,
+            canEditSchedule: false,
+            canEditQuota: false,
+            canViewAudit: false
+          };
+        }
+        if (normalized === 'Parent') {
+          return {
+            canLock: true,
+            canExtend: true,
+            canUnlock: true,
+            canBonus: true,
+            canEditSchedule: false,
+            canEditQuota: false,
+            canViewAudit: true
+          };
+        }
+        return {
+          canLock: true,
+          canExtend: true,
+          canUnlock: true,
+          canBonus: true,
+          canEditSchedule: true,
+          canEditQuota: true,
+          canViewAudit: true
+        };
       }
 
       function bytesToHex(bytes) {
@@ -1295,9 +1737,68 @@ self.addEventListener('fetch', (event) => {
         );
       }
 
+      function saveAuthRecord(record, persistInLocalStorage) {
+        const serialized = JSON.stringify(record);
+        try {
+          localStorage.removeItem(MEMBER_AUTH_STORAGE);
+          sessionStorage.removeItem(MEMBER_AUTH_STORAGE);
+          sessionStorage.removeItem(KEY_STORAGE);
+          if (persistInLocalStorage) {
+            localStorage.setItem(MEMBER_AUTH_STORAGE, serialized);
+          } else {
+            sessionStorage.setItem(MEMBER_AUTH_STORAGE, serialized);
+            if (record.type === 'admin' && record.secretBase64) {
+              sessionStorage.setItem(KEY_STORAGE, record.secretBase64);
+            }
+          }
+        } catch {
+          // Fallback to sessionStorage if localStorage is blocked in private mode.
+          sessionStorage.setItem(MEMBER_AUTH_STORAGE, serialized);
+        }
+      }
+
+      function clearAllStoredAuth() {
+        try { localStorage.removeItem(MEMBER_AUTH_STORAGE); } catch { /* ignore */ }
+        try { sessionStorage.removeItem(MEMBER_AUTH_STORAGE); } catch { /* ignore */ }
+        try { sessionStorage.removeItem(KEY_STORAGE); } catch { /* ignore */ }
+      }
+
+      function readStoredAuthRecord() {
+        let raw = null;
+        try { raw = localStorage.getItem(MEMBER_AUTH_STORAGE); } catch { raw = null; }
+        if (!raw) {
+          try { raw = sessionStorage.getItem(MEMBER_AUTH_STORAGE); } catch { raw = null; }
+        }
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed.secretBase64 === 'string' && parsed.secretBase64.trim()) {
+              return parsed;
+            }
+          } catch {
+            clearAllStoredAuth();
+          }
+        }
+
+        let legacyKey = null;
+        try { legacyKey = sessionStorage.getItem(KEY_STORAGE); } catch { legacyKey = null; }
+        if (legacyKey && legacyKey.trim()) {
+          return {
+            type: 'admin',
+            memberId: null,
+            displayName: 'Administrator',
+            role: 'Admin',
+            secretBase64: legacyKey.trim(),
+            machineName: ''
+          };
+        }
+
+        return null;
+      }
+
       async function signedApiRequest(method, path, payloadObj) {
         if (!state.cryptoKey) {
-          throw new Error('Shared secret is not configured.');
+          throw new Error('Not signed in. Pair this phone or enter an Admin Master Key.');
         }
 
         const upperMethod = method.toUpperCase();
@@ -1325,6 +1826,11 @@ self.addEventListener('fetch', (event) => {
           'X-FocusLock-Nonce': nonce,
           'X-FocusLock-Signature': signatureB64
         };
+
+        // Include X-FocusLock-Member only for paired family members; omit for legacy Admin Master Key.
+        if (state.auth && state.auth.memberId) {
+          headers['X-FocusLock-Member'] = state.auth.memberId;
+        }
 
         const init = {
           method: upperMethod,
@@ -1360,8 +1866,27 @@ self.addEventListener('fetch', (event) => {
         }
 
         if (response.status === 401 || response.status === 403) {
+          if (response.status === 403) {
+            let serverMsg = '';
+            try {
+              const forbiddenText = await response.text();
+              if (forbiddenText) {
+                const parsed403 = JSON.parse(forbiddenText);
+                if (parsed403 && typeof parsed403.message === 'string' && parsed403.message.trim()) {
+                  serverMsg = parsed403.message.trim();
+                }
+              }
+            } catch {
+              // Ignore non-JSON 403 responses
+            }
+            const roleName = getCurrentRole();
+            throw new PermissionError(
+              serverMsg || ('Your role (' + roleName + ') is not permitted to perform this action.')
+            );
+          }
+
           setConnectionState('auth', 'Auth Failed');
-          throw new Error('Authentication failed. Verify your shared secret and device clock.');
+          throw new Error('Authentication failed. Verify your credentials, access status, and device clock.');
         }
 
         const responseBytes = new Uint8Array(await response.arrayBuffer());
@@ -1454,6 +1979,114 @@ self.addEventListener('fetch', (event) => {
         return r === 0 ? h + 'h' : h + 'h ' + r + 'm';
       }
 
+      function setInlineMsg(id, message, kind) {
+        const el = $(id);
+        if (!message) {
+          el.classList.add('hidden');
+          el.textContent = '';
+          return;
+        }
+        el.className = 'inline-msg ' + (kind || '');
+        el.textContent = message;
+      }
+
+      function switchOnboardingTab(mode) {
+        const isPair = mode !== 'admin';
+        $('segPairBtn').classList.toggle('active', isPair);
+        $('segPairBtn').setAttribute('aria-selected', isPair ? 'true' : 'false');
+        $('segAdminBtn').classList.toggle('active', !isPair);
+        $('segAdminBtn').setAttribute('aria-selected', !isPair ? 'true' : 'false');
+        $('onboardTabPair').classList.toggle('hidden', !isPair);
+        $('onboardTabAdmin').classList.toggle('hidden', isPair);
+      }
+
+      function applyRoleUi() {
+        const role = getCurrentRole();
+        const perms = getRolePermissions(role);
+
+        // Identity badge styling & label
+        const badge = $('identityBadge');
+        if (state.auth) {
+          badge.classList.remove('hidden', 'role-parent', 'role-locker');
+          if (state.auth.type === 'member') {
+            $('identityText').textContent = state.auth.displayName + ' · ' + role;
+            if (role === 'Parent') badge.classList.add('role-parent');
+            else if (role === 'Locker') badge.classList.add('role-locker');
+          } else {
+            $('identityText').textContent = 'Administrator';
+          }
+        } else {
+          badge.classList.add('hidden');
+        }
+
+        // Control tab role gating
+        const unlockBtn = $('earlyUnlockBtn');
+        unlockBtn.classList.toggle('hidden', !perms.canUnlock);
+        unlockBtn.disabled = !perms.canUnlock;
+        $('lockerUnlockHint').classList.toggle('hidden', perms.canUnlock);
+
+        $('controlBonusRow').classList.toggle('hidden', !perms.canBonus);
+        $('bonus15Btn').disabled = !perms.canBonus;
+        $('bonus30Btn').disabled = !perms.canBonus;
+
+        // Schedule tab role gating
+        $('scheduleReadOnlyBadge').classList.toggle('hidden', perms.canEditSchedule);
+        $('scheduleReadOnlyBanner').classList.toggle('hidden', perms.canEditSchedule);
+        $('scheduleEnabledChk').disabled = !perms.canEditSchedule;
+        $('scheduleTzInput').disabled = !perms.canEditSchedule;
+        $('scheduleEditActions').classList.toggle('hidden', !perms.canEditSchedule);
+        $('addWindowBtn').disabled = !perms.canEditSchedule;
+        $('saveScheduleBtn').disabled = !perms.canEditSchedule;
+
+        // Quota tab role gating
+        $('quotaReadOnlyBadge').classList.toggle('hidden', perms.canEditQuota);
+        $('quotaReadOnlyBanner').classList.toggle('hidden', perms.canEditQuota);
+        $('quotaReadOnlyText').textContent = role === 'Parent'
+          ? 'Quota configuration is read-only for the Parent role. You can still grant bonus time below.'
+          : 'Quota configuration and bonus grants are read-only for the Locker role.';
+        $('quotaEnabledChk').disabled = !perms.canEditQuota;
+        $('weekdayLimitInput').disabled = !perms.canEditQuota;
+        $('weekendLimitInput').disabled = !perms.canEditQuota;
+        $('quotaTzInput').disabled = !perms.canEditQuota;
+        $('saveQuotaBtn').classList.toggle('hidden', !perms.canEditQuota);
+        $('saveQuotaBtn').disabled = !perms.canEditQuota;
+
+        $('quotaTabBonusRow').classList.toggle('hidden', !perms.canBonus);
+        $('quotaTabBonus15').disabled = !perms.canBonus;
+        $('quotaTabBonus30').disabled = !perms.canBonus;
+
+        // Audit tab visibility (hidden cleanly for Locker)
+        document.querySelectorAll('[data-tab="audit"]').forEach((btn) => {
+          btn.classList.toggle('hidden', !perms.canViewAudit);
+        });
+        $('mobileNav').classList.toggle('cols-3', !perms.canViewAudit);
+
+        if (!perms.canViewAudit && state.activeTab === 'audit') {
+          switchTab('control');
+        }
+      }
+
+      function updateAuthUi() {
+        const signedIn = !!state.cryptoKey && !!state.auth;
+        document.body.classList.toggle('signed-out', !signedIn);
+        $('onboardingSection').classList.toggle('hidden', signedIn);
+        $('dashboardShell').classList.toggle('hidden', !signedIn);
+        $('desktopNav').classList.toggle('hidden', !signedIn);
+        $('mobileNav').classList.toggle('hidden', !signedIn);
+        $('signOutBtn').classList.toggle('hidden', !signedIn);
+
+        if (signedIn) {
+          if (state.auth.machineName && !state.status) {
+            $('brandSub').textContent = state.auth.machineName;
+          }
+          applyRoleUi();
+        } else {
+          $('identityBadge').classList.add('hidden');
+          $('brandSub').textContent = 'Family Phone App';
+          setConnectionState('', 'Sign In Required');
+        }
+      }
+
       function updateRing() {
         const st = state.status;
         const circle = $('ringProgress');
@@ -1507,7 +2140,7 @@ self.addEventListener('fetch', (event) => {
           state.lockTotalSeconds = 0;
         }
 
-        const machine = st.machineName || 'FocusLock Host';
+        const machine = st.machineName || (state.auth && state.auth.machineName) || 'FocusLock Host';
         $('brandSub').textContent = st.targetUsername ? machine + ' · ' + st.targetUsername : machine;
         $('statusSubtitle').textContent = st.restrictionSource
           ? 'Source: ' + st.restrictionSource
@@ -1594,7 +2227,27 @@ self.addEventListener('fetch', (event) => {
           dqCard.classList.add('hidden');
         }
 
+        applyRoleUi();
         updateRing();
+      }
+
+      function handleApiError(err, silent) {
+        if (err && err.isRateLimit) {
+          const now = Date.now();
+          if (!silent || now - state.lastRateLimitToastAt >= 15000) {
+            state.lastRateLimitToastAt = now;
+            showToast(err.message, 'err');
+          }
+          return;
+        }
+        if (err && err.isPermission) {
+          showToast(err.message, 'warn');
+          return;
+        }
+        if (!silent) showToast(err.message, 'err');
+        if (err && typeof err.message === 'string' && err.message.indexOf('Authentication') === -1) {
+          setConnectionState('err', 'Offline');
+        }
       }
 
       async function loadStatus(silent = false) {
@@ -1603,18 +2256,7 @@ self.addEventListener('fetch', (event) => {
           const st = await signedApiRequest('GET', '/api/status');
           renderStatus(st);
         } catch (err) {
-          if (err && err.isRateLimit) {
-            const now = Date.now();
-            if (!silent || now - state.lastRateLimitToastAt >= 15000) {
-              state.lastRateLimitToastAt = now;
-              showToast(err.message, 'err');
-            }
-            return;
-          }
-          if (!silent) showToast(err.message, 'err');
-          if (err.message.indexOf('Authentication') === -1) {
-            setConnectionState('err', 'Offline');
-          }
+          handleApiError(err, silent);
         }
       }
 
@@ -1631,7 +2273,7 @@ self.addEventListener('fetch', (event) => {
           renderStatus(st);
           showToast('Lock activated for ' + formatMins(mins) + '.');
         } catch (err) {
-          showToast(err.message, 'err');
+          handleApiError(err, false);
         }
       }
 
@@ -1642,28 +2284,38 @@ self.addEventListener('fetch', (event) => {
           renderStatus(st);
           showToast('Extended lock by +' + additionalMinutes + 'm.');
         } catch (err) {
-          showToast(err.message, 'err');
+          handleApiError(err, false);
         }
       }
 
       async function unlockNow() {
+        const perms = getRolePermissions(getCurrentRole());
+        if (!perms.canUnlock) {
+          showToast('Your role (' + getCurrentRole() + ') is not permitted to perform this action.', 'warn');
+          return;
+        }
         try {
           const st = await signedApiRequest('POST', '/api/unlock');
           renderStatus(st);
           showToast('Unlock command accepted.');
         } catch (err) {
-          showToast(err.message, 'err');
+          handleApiError(err, false);
         }
       }
 
       async function grantBonus(minutes) {
+        const perms = getRolePermissions(getCurrentRole());
+        if (!perms.canBonus) {
+          showToast('Your role (' + getCurrentRole() + ') is not permitted to perform this action.', 'warn');
+          return;
+        }
         try {
           const quota = await signedApiRequest('POST', '/api/policies/bonus', { minutes });
           renderQuota(quota);
           await loadStatus(true);
           showToast('Granted +' + minutes + 'm bonus time.');
         } catch (err) {
-          showToast(err.message, 'err');
+          handleApiError(err, false);
         }
       }
 
@@ -1679,10 +2331,13 @@ self.addEventListener('fetch', (event) => {
       }
 
       function renderScheduleEditor() {
+        const canEdit = getRolePermissions(getCurrentRole()).canEditSchedule;
         $('scheduleEnabledChk').checked = !!state.schedule.enabled;
+        $('scheduleEnabledChk').disabled = !canEdit;
         $('scheduleTzInput').value = state.schedule.timeZoneId !== undefined && state.schedule.timeZoneId !== null
           ? state.schedule.timeZoneId
           : 'UTC';
+        $('scheduleTzInput').disabled = !canEdit;
         const list = $('scheduleWindowsList');
         list.textContent = '';
 
@@ -1690,17 +2345,20 @@ self.addEventListener('fetch', (event) => {
         if (windows.length === 0) {
           const empty = document.createElement('div');
           empty.className = 'empty-state';
-          empty.textContent = 'No restricted schedule windows configured. Click "+ Add Window" to create one.';
+          empty.textContent = canEdit
+            ? 'No restricted schedule windows configured. Click "+ Add Window" to create one.'
+            : 'No restricted schedule windows are currently configured.';
           list.appendChild(empty);
           return;
         }
 
         windows.forEach((win, index) => {
           const row = document.createElement('div');
-          row.className = 'window-item';
+          row.className = canEdit ? 'window-item' : 'window-item readonly';
 
           const daySel = document.createElement('select');
           daySel.setAttribute('aria-label', 'Day of week');
+          daySel.disabled = !canEdit;
           DAY_NAMES.forEach((name, dayIdx) => {
             const opt = document.createElement('option');
             opt.value = String(dayIdx);
@@ -1716,6 +2374,7 @@ self.addEventListener('fetch', (event) => {
           startInput.type = 'time';
           startInput.value = (win.startTime || '21:00').slice(0, 5);
           startInput.setAttribute('aria-label', 'Start time');
+          startInput.disabled = !canEdit;
           startInput.addEventListener('change', () => {
             state.schedule.restrictedWindows[index].startTime = startInput.value;
           });
@@ -1724,23 +2383,27 @@ self.addEventListener('fetch', (event) => {
           endInput.type = 'time';
           endInput.value = (win.endTime || '07:00').slice(0, 5);
           endInput.setAttribute('aria-label', 'End time');
+          endInput.disabled = !canEdit;
           endInput.addEventListener('change', () => {
             state.schedule.restrictedWindows[index].endTime = endInput.value;
-          });
-
-          const delBtn = document.createElement('button');
-          delBtn.type = 'button';
-          delBtn.className = 'btn sm danger-outline remove-win';
-          delBtn.textContent = 'Remove';
-          delBtn.addEventListener('click', () => {
-            state.schedule.restrictedWindows.splice(index, 1);
-            renderScheduleEditor();
           });
 
           row.appendChild(daySel);
           row.appendChild(startInput);
           row.appendChild(endInput);
-          row.appendChild(delBtn);
+
+          if (canEdit) {
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'btn sm danger-outline remove-win';
+            delBtn.textContent = 'Remove';
+            delBtn.addEventListener('click', () => {
+              state.schedule.restrictedWindows.splice(index, 1);
+              renderScheduleEditor();
+            });
+            row.appendChild(delBtn);
+          }
+
           list.appendChild(row);
         });
       }
@@ -1762,11 +2425,15 @@ self.addEventListener('fetch', (event) => {
           };
           renderScheduleEditor();
         } catch (err) {
-          showToast('Schedule load failed: ' + err.message, 'err');
+          handleApiError(err, false);
         }
       }
 
       async function saveSchedule() {
+        if (!getRolePermissions(getCurrentRole()).canEditSchedule) {
+          showToast('Your role (' + getCurrentRole() + ') is not permitted to perform this action.', 'warn');
+          return;
+        }
         try {
           const payload = {
             enabled: $('scheduleEnabledChk').checked,
@@ -1790,7 +2457,7 @@ self.addEventListener('fetch', (event) => {
           renderScheduleEditor();
           showToast('Weekly schedule saved.');
         } catch (err) {
-          showToast(err.message, 'err');
+          handleApiError(err, false);
         }
       }
 
@@ -1856,11 +2523,15 @@ self.addEventListener('fetch', (event) => {
           const q = await signedApiRequest('GET', '/api/policies/quota');
           renderQuota(q);
         } catch (err) {
-          showToast('Quota load failed: ' + err.message, 'err');
+          handleApiError(err, false);
         }
       }
 
       async function saveQuota() {
+        if (!getRolePermissions(getCurrentRole()).canEditQuota) {
+          showToast('Your role (' + getCurrentRole() + ') is not permitted to perform this action.', 'warn');
+          return;
+        }
         try {
           const payload = {
             enabled: $('quotaEnabledChk').checked,
@@ -1873,7 +2544,7 @@ self.addEventListener('fetch', (event) => {
           await loadStatus(true);
           showToast('Daily quota updated.');
         } catch (err) {
-          showToast(err.message, 'err');
+          handleApiError(err, false);
         }
       }
 
@@ -1882,7 +2553,7 @@ self.addEventListener('fetch', (event) => {
         const n = (evName || '').toLowerCase();
         if (filter === 'lock') return n.includes('lock') && !n.includes('unlock');
         if (filter === 'unlock') return n.includes('unlock') || n.includes('expired');
-        if (filter === 'auth') return n.includes('auth') || n.includes('replay') || n.includes('secret') || n.includes('cert');
+        if (filter === 'auth') return n.includes('auth') || n.includes('replay') || n.includes('secret') || n.includes('cert') || n.includes('family');
         if (filter === 'account') return n.includes('account') || n.includes('session') || n.includes('recovery');
         if (filter === 'policy') return n.includes('policy') || n.includes('schedule') || n.includes('quota') || n.includes('bonus');
         return true;
@@ -1978,87 +2649,228 @@ self.addEventListener('fetch', (event) => {
       }
 
       async function loadAudit() {
-        if (!state.cryptoKey) return;
+        if (!state.cryptoKey || !getRolePermissions(getCurrentRole()).canViewAudit) return;
         try {
           state.audit = await signedApiRequest('GET', '/api/audit');
           renderAudit();
         } catch (err) {
-          showToast('Audit load failed: ' + err.message, 'err');
+          handleApiError(err, false);
         }
       }
 
       function switchTab(tab) {
-        state.activeTab = tab;
+        const perms = getRolePermissions(getCurrentRole());
+        const targetTab = (tab === 'audit' && !perms.canViewAudit) ? 'control' : tab;
+        state.activeTab = targetTab;
         ['control', 'schedule', 'quota', 'audit'].forEach((name) => {
-          $('tab-' + name).classList.toggle('hidden', name !== tab);
+          $('tab-' + name).classList.toggle('hidden', name !== targetTab);
         });
         document.querySelectorAll('[data-tab]').forEach((btn) => {
-          btn.classList.toggle('active', btn.getAttribute('data-tab') === tab);
+          btn.classList.toggle('active', btn.getAttribute('data-tab') === targetTab);
         });
         if (state.cryptoKey) {
-          if (tab === 'control') loadStatus(true);
-          else if (tab === 'schedule') loadSchedule();
-          else if (tab === 'quota') loadQuota();
-          else if (tab === 'audit') loadAudit();
+          if (targetTab === 'control') loadStatus(true);
+          else if (targetTab === 'schedule') loadSchedule();
+          else if (targetTab === 'quota') loadQuota();
+          else if (targetTab === 'audit') loadAudit();
         }
       }
 
-      function updateKeyUi(hasKey) {
-        const btn = $('openKeyBtn');
-        btn.classList.toggle('key-ready', hasKey);
-        btn.classList.toggle('key-missing', !hasKey);
-        btn.textContent = hasKey ? 'Key Set' : 'Set Key';
-        $('keyBanner').classList.toggle('hidden', hasKey);
-        if (!hasKey) {
-          setConnectionState('', 'Key Required');
+      async function pairWithCode(rawCode, options = {}) {
+        const pairingCode = String(rawCode || '').trim().toUpperCase();
+        const remember = options.remember !== undefined ? !!options.remember : $('rememberPhoneChk').checked;
+
+        setInlineMsg('pairStatusMsg', '', '');
+        if (!pairingCode) {
+          setInlineMsg('pairStatusMsg', 'Enter your Family Pairing Code (for example FL-ABCD-EFGH).', 'err');
+          return false;
+        }
+
+        if (!window.crypto || !window.crypto.subtle) {
+          const msg = 'HTTPS is required before pairing so your signing key can be protected with Web Crypto.';
+          setInlineMsg('pairStatusMsg', msg, 'err');
+          showToast(msg, 'err');
+          return false;
+        }
+
+        const btn = $('pairPhoneBtn');
+        btn.disabled = true;
+        btn.textContent = options.fromQr ? 'Auto-Pairing…' : 'Pairing…';
+
+        try {
+          const response = await fetch('/api/family/pair', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pairingCode }),
+            cache: 'no-store',
+            credentials: 'same-origin'
+          });
+
+          const text = await response.text();
+          let parsed = null;
+          if (text) {
+            try { parsed = JSON.parse(text); } catch { parsed = null; }
+          }
+
+          if (!response.ok) {
+            const errMsg = parsed && typeof parsed.message === 'string' && parsed.message.trim()
+              ? parsed.message.trim()
+              : (response.status === 429
+                  ? 'Too many pairing attempts. Please wait a moment and try again.'
+                  : 'Invalid or expired pairing code.');
+            setInlineMsg('pairStatusMsg', errMsg, 'err');
+            showToast(errMsg, 'err');
+            return false;
+          }
+
+          if (!parsed || !parsed.memberId || !parsed.secretBase64) {
+            throw new Error('Unexpected pairing response from FocusLock service.');
+          }
+
+          const importedKey = await importSharedKey(parsed.secretBase64);
+          const role = normalizeRole(parsed.role);
+          const displayName = String(parsed.displayName || 'Family Member').trim() || 'Family Member';
+          const machineName = String(parsed.machineName || '').trim();
+
+          const authRecord = {
+            type: 'member',
+            memberId: String(parsed.memberId),
+            displayName,
+            role,
+            secretBase64: String(parsed.secretBase64).trim(),
+            machineName
+          };
+
+          saveAuthRecord(authRecord, remember);
+          state.cryptoKey = importedKey;
+          state.auth = {
+            type: 'member',
+            memberId: authRecord.memberId,
+            displayName: authRecord.displayName,
+            role: authRecord.role,
+            machineName: authRecord.machineName
+          };
+
+          $('pairCodeInput').value = '';
+          setInlineMsg('pairStatusMsg', '', '');
+          updateAuthUi();
+          switchTab('control');
+          setConnectionState('', 'Connecting…');
+          showToast('Paired as ' + displayName + ' (' + role + ')!');
+          await loadStatus(false);
+          return true;
+        } catch (err) {
+          const msg = err && err.message ? err.message : 'Unable to pair this phone.';
+          setInlineMsg('pairStatusMsg', msg, 'err');
+          showToast(msg, 'err');
+          return false;
+        } finally {
+          btn.disabled = false;
+          btn.textContent = 'Pair Phone';
         }
       }
 
-      function openKeyModal() {
-        $('secretInput').value = sessionStorage.getItem(KEY_STORAGE) || '';
-        $('keyModal').classList.remove('hidden');
-        $('secretInput').focus();
+      async function signInWithAdminKey() {
+        const raw = $('adminKeyInput').value.trim();
+        const remember = $('rememberAdminChk').checked;
+        setInlineMsg('adminStatusMsg', '', '');
+
+        try {
+          const imported = await importSharedKey(raw);
+          const authRecord = {
+            type: 'admin',
+            memberId: null,
+            displayName: 'Administrator',
+            role: 'Admin',
+            secretBase64: raw,
+            machineName: ''
+          };
+          saveAuthRecord(authRecord, remember);
+          state.cryptoKey = imported;
+          state.auth = {
+            type: 'admin',
+            memberId: null,
+            displayName: 'Administrator',
+            role: 'Admin',
+            machineName: ''
+          };
+          $('adminKeyInput').value = '';
+          updateAuthUi();
+          switchTab('control');
+          setConnectionState('', 'Connecting…');
+          showToast('Signed in as Administrator.');
+          await loadStatus(false);
+        } catch (err) {
+          const msg = err && err.message ? err.message : 'Invalid shared secret.';
+          setInlineMsg('adminStatusMsg', msg, 'err');
+          showToast(msg, 'err');
+        }
       }
 
-      function closeKeyModal() {
-        $('keyModal').classList.add('hidden');
-        $('secretInput').value = '';
+      function openSignOutModal() {
+        const who = state.auth
+          ? (state.auth.type === 'member'
+              ? state.auth.displayName + ' (' + getCurrentRole() + ')'
+              : 'Administrator')
+          : 'this account';
+        $('signOutModalText').textContent =
+          'Sign out ' + who + ' and forget the saved signing key on this phone? You will need a new Family Code or Admin Master Key to sign back in.';
+        $('signOutModal').classList.remove('hidden');
       }
 
-      function clearStoredKey() {
-        sessionStorage.removeItem(KEY_STORAGE);
+      function signOutAndForgetKey() {
+        clearAllStoredAuth();
         state.cryptoKey = null;
+        state.auth = null;
         state.status = null;
         state.quota = null;
         state.audit = null;
-        updateKeyUi(false);
+        state.lockTotalSeconds = 0;
+        state.localRemainingSeconds = 0;
+        state.localGraceSeconds = 0;
+        state.activeTab = 'control';
+        $('signOutModal').classList.add('hidden');
+        updateAuthUi();
         updateRing();
-        closeKeyModal();
-        showToast('Shared key cleared from this session.');
+        switchOnboardingTab('pair');
+        showToast('Signed out and forgot key on this phone.');
       }
 
-      async function saveKeyFromModal() {
-        const raw = $('secretInput').value.trim();
-        try {
-          const imported = await importSharedKey(raw);
-          sessionStorage.setItem(KEY_STORAGE, raw);
-          state.cryptoKey = imported;
-          updateKeyUi(true);
-          closeKeyModal();
-          setConnectionState('', 'Connecting…');
-          await loadStatus(false);
-          if (state.activeTab === 'schedule') await loadSchedule();
-          if (state.activeTab === 'quota') await loadQuota();
-          if (state.activeTab === 'audit') await loadAudit();
-          showToast('Shared secret saved for this browser session.');
-        } catch (err) {
-          showToast(err.message, 'err');
-        }
+      function detectPlatformHints() {
+        const ua = navigator.userAgent || '';
+        const isIos = /iPhone|iPad|iPod/i.test(ua);
+        const isAndroid = /Android/i.test(ua);
+        $('caIosBox').classList.toggle('highlighted', isIos);
+        $('pwaIosBox').classList.toggle('highlighted', isIos);
+        $('caAndroidBox').classList.toggle('highlighted', isAndroid);
+        $('pwaAndroidBox').classList.toggle('highlighted', isAndroid);
+      }
+
+      function isRunningStandalone() {
+        return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+          window.navigator.standalone === true;
+      }
+
+      function updateInstallBannerVisibility() {
+        let dismissed = false;
+        try { dismissed = localStorage.getItem(INSTALL_DISMISSED_STORAGE) === '1'; } catch { dismissed = false; }
+        const shouldShow = !isRunningStandalone() && !dismissed;
+        $('installBanner').classList.toggle('hidden', !shouldShow);
+      }
+
+      function openInstallModal() {
+        detectPlatformHints();
+        $('nativeInstallPromptBtn').classList.toggle('hidden', !state.deferredInstallPrompt);
+        $('installModal').classList.remove('hidden');
+      }
+
+      function closeInstallModal() {
+        $('installModal').classList.add('hidden');
       }
 
       function applyTheme(theme) {
         document.documentElement.setAttribute('data-theme', theme);
-        localStorage.setItem(THEME_STORAGE, theme);
+        try { localStorage.setItem(THEME_STORAGE, theme); } catch { /* ignore */ }
         $('themeBtn').textContent = theme === 'dark' ? 'Light' : 'Dark';
       }
 
@@ -2092,13 +2904,36 @@ self.addEventListener('fetch', (event) => {
         scheduleNextPoll(state.pollDelayMs);
       }
 
+      function wireModalDismiss(backdropId, closeFn) {
+        $(backdropId).addEventListener('click', (e) => {
+          if (e.target === $(backdropId)) closeFn();
+        });
+      }
+
       async function init() {
-        const savedTheme = localStorage.getItem(THEME_STORAGE) || 'dark';
+        let savedTheme = 'dark';
+        try { savedTheme = localStorage.getItem(THEME_STORAGE) || 'dark'; } catch { savedTheme = 'dark'; }
         applyTheme(savedTheme === 'light' ? 'light' : 'dark');
 
         if (!window.crypto || !window.crypto.subtle) {
           $('cryptoBanner').classList.remove('hidden');
         }
+
+        updateInstallBannerVisibility();
+        detectPlatformHints();
+
+        window.addEventListener('beforeinstallprompt', (e) => {
+          e.preventDefault();
+          state.deferredInstallPrompt = e;
+          $('nativeInstallPromptBtn').classList.remove('hidden');
+        });
+
+        window.addEventListener('appinstalled', () => {
+          state.deferredInstallPrompt = null;
+          $('nativeInstallPromptBtn').classList.add('hidden');
+          $('installBanner').classList.add('hidden');
+          showToast('FocusLock installed on your Home Screen!');
+        });
 
         document.querySelectorAll('[data-tab]').forEach((btn) => {
           btn.addEventListener('click', () => switchTab(btn.getAttribute('data-tab')));
@@ -2109,15 +2944,56 @@ self.addEventListener('fetch', (event) => {
           applyTheme(current === 'dark' ? 'light' : 'dark');
         });
 
-        $('openKeyBtn').addEventListener('click', openKeyModal);
-        $('bannerKeyBtn').addEventListener('click', openKeyModal);
-        $('closeKeyBtn').addEventListener('click', closeKeyModal);
-        $('saveKeyBtn').addEventListener('click', saveKeyFromModal);
-        $('clearKeyBtn').addEventListener('click', clearStoredKey);
-        $('revealSecretChk').addEventListener('change', (e) => {
-          $('secretInput').type = e.target.checked ? 'text' : 'password';
+        $('openInstallBtn').addEventListener('click', openInstallModal);
+        $('bannerInstallBtn').addEventListener('click', openInstallModal);
+        $('onboardingInstallBtn').addEventListener('click', openInstallModal);
+        $('closeInstallBtn').addEventListener('click', closeInstallModal);
+        wireModalDismiss('installModal', closeInstallModal);
+
+        $('dismissInstallBannerBtn').addEventListener('click', () => {
+          try { localStorage.setItem(INSTALL_DISMISSED_STORAGE, '1'); } catch { /* ignore */ }
+          $('installBanner').classList.add('hidden');
         });
 
+        $('nativeInstallPromptBtn').addEventListener('click', async () => {
+          if (!state.deferredInstallPrompt) return;
+          const promptEvent = state.deferredInstallPrompt;
+          state.deferredInstallPrompt = null;
+          promptEvent.prompt();
+          try { await promptEvent.userChoice; } catch { /* ignore */ }
+          $('nativeInstallPromptBtn').classList.add('hidden');
+        });
+
+        $('signOutBtn').addEventListener('click', openSignOutModal);
+        $('cancelSignOutBtn').addEventListener('click', () => $('signOutModal').classList.add('hidden'));
+        $('confirmSignOutBtn').addEventListener('click', signOutAndForgetKey);
+        wireModalDismiss('signOutModal', () => $('signOutModal').classList.add('hidden'));
+
+        // Onboarding controls
+        $('segPairBtn').addEventListener('click', () => switchOnboardingTab('pair'));
+        $('segAdminBtn').addEventListener('click', () => switchOnboardingTab('admin'));
+
+        $('pairCodeInput').addEventListener('input', (e) => {
+          const pos = e.target.selectionStart;
+          e.target.value = e.target.value.toUpperCase();
+          if (pos !== null) {
+            try { e.target.setSelectionRange(pos, pos); } catch { /* ignore */ }
+          }
+        });
+        $('pairCodeInput').addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') pairWithCode($('pairCodeInput').value);
+        });
+        $('pairPhoneBtn').addEventListener('click', () => pairWithCode($('pairCodeInput').value));
+
+        $('revealAdminKeyChk').addEventListener('change', (e) => {
+          $('adminKeyInput').type = e.target.checked ? 'text' : 'password';
+        });
+        $('adminKeyInput').addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') signInWithAdminKey();
+        });
+        $('adminSignInBtn').addEventListener('click', signInWithAdminKey);
+
+        // Control tab
         $('refreshStatusBtn').addEventListener('click', () => loadStatus(false));
         document.querySelectorAll('.preset-btn').forEach((btn) => {
           btn.addEventListener('click', () => lockFor(btn.getAttribute('data-mins')));
@@ -2132,12 +3008,14 @@ self.addEventListener('fetch', (event) => {
           $('unlockModal').classList.add('hidden');
           await unlockNow();
         });
+        wireModalDismiss('unlockModal', () => $('unlockModal').classList.add('hidden'));
 
         $('bonus15Btn').addEventListener('click', () => grantBonus(15));
         $('bonus30Btn').addEventListener('click', () => grantBonus(30));
         $('quotaTabBonus15').addEventListener('click', () => grantBonus(15));
         $('quotaTabBonus30').addEventListener('click', () => grantBonus(30));
 
+        // Schedule tab (preserves draft edits when adding/removing windows)
         $('scheduleEnabledChk').addEventListener('change', (e) => {
           state.schedule.enabled = !!e.target.checked;
         });
@@ -2149,14 +3027,17 @@ self.addEventListener('fetch', (event) => {
         });
         $('reloadScheduleBtn').addEventListener('click', loadSchedule);
         $('addWindowBtn').addEventListener('click', () => {
+          if (!getRolePermissions(getCurrentRole()).canEditSchedule) return;
           state.schedule.restrictedWindows.push({ day: 1, startTime: '21:00', endTime: '07:00' });
           renderScheduleEditor();
         });
         $('saveScheduleBtn').addEventListener('click', saveSchedule);
 
+        // Quota tab
         $('reloadQuotaBtn').addEventListener('click', loadQuota);
         $('saveQuotaBtn').addEventListener('click', saveQuota);
 
+        // Audit tab
         $('reloadAuditBtn').addEventListener('click', loadAudit);
         $('auditSearchInput').addEventListener('input', renderAudit);
         $('auditFilterChips').querySelectorAll('.chip').forEach((chip) => {
@@ -2167,23 +3048,62 @@ self.addEventListener('fetch', (event) => {
           });
         });
 
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            closeInstallModal();
+            $('signOutModal').classList.add('hidden');
+            $('unlockModal').classList.add('hidden');
+          }
+        });
+
         startTimers();
 
-        const storedKey = sessionStorage.getItem(KEY_STORAGE);
-        if (storedKey) {
+        // 1. Check for 1-tap QR code auto-pairing (?pair=FL-XXXX-XXXX)
+        const pairParam = new URLSearchParams(window.location.search).get('pair');
+        if (pairParam && pairParam.trim()) {
           try {
-            state.cryptoKey = await importSharedKey(storedKey);
-            updateKeyUi(true);
+            history.replaceState(null, '', '/app');
+          } catch {
+            // Ignore restricted history state updates
+          }
+          const cleanCode = pairParam.trim().toUpperCase();
+          $('pairCodeInput').value = cleanCode;
+          switchOnboardingTab('pair');
+          updateAuthUi();
+          const paired = await pairWithCode(cleanCode, { remember: true, fromQr: true });
+          if (paired) {
+            registerServiceWorker();
+            return;
+          }
+        }
+
+        // 2. Otherwise restore persisted Family Member or Legacy Admin credentials
+        const stored = readStoredAuthRecord();
+        if (stored) {
+          try {
+            state.cryptoKey = await importSharedKey(stored.secretBase64);
+            state.auth = {
+              type: stored.type === 'member' && stored.memberId ? 'member' : 'admin',
+              memberId: stored.type === 'member' && stored.memberId ? String(stored.memberId) : null,
+              displayName: stored.displayName || (stored.memberId ? 'Family Member' : 'Administrator'),
+              role: normalizeRole(stored.role || 'Admin'),
+              machineName: stored.machineName || ''
+            };
+            updateAuthUi();
             setConnectionState('', 'Connecting…');
             await loadStatus(true);
           } catch {
-            sessionStorage.removeItem(KEY_STORAGE);
-            updateKeyUi(false);
+            clearAllStoredAuth();
+            updateAuthUi();
           }
         } else {
-          updateKeyUi(false);
+          updateAuthUi();
         }
 
+        registerServiceWorker();
+      }
+
+      function registerServiceWorker() {
         if ('serviceWorker' in navigator) {
           navigator.serviceWorker.register('/app/sw.js', { scope: '/app' }).catch((err) => {
             const detail = err && err.message ? err.message : String(err || 'Unknown error');
