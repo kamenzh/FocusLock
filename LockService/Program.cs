@@ -31,8 +31,10 @@ var settings = builder.Configuration.GetSection("Service").Get<ServiceSettings>(
 var enforcement = builder.Configuration.GetSection("AccountEnforcement").Get<AccountEnforcementSettings>() ?? new();
 var authentication = builder.Configuration.GetSection("Authentication").Get<AuthenticationSettings>() ?? new();
 var lan = builder.Configuration.GetSection("Lan").Get<LanSecuritySettings>() ?? new();
+var targetDashboard = builder.Configuration.GetSection("TargetDashboard").Get<TargetDashboardSettings>() ?? new();
 
 lan.Validate();
+targetDashboard.Validate();
 var address = settings.Validate(allowExternalTransportOnly: lan.Enabled);
 var secretScope = authentication.ResolveScope();
 
@@ -101,12 +103,36 @@ builder.Services.AddRateLimiter(options =>
             QueueLimit = 0
         });
     });
+    options.AddPolicy(TargetApiEndpoints.TargetApiRateLimitPolicy, httpContext =>
+    {
+        var partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "local-target";
+        return RateLimitPartition.GetSlidingWindowLimiter(partitionKey, _ => new SlidingWindowRateLimiterOptions
+        {
+            PermitLimit = 60,
+            Window = TimeSpan.FromMinutes(1),
+            SegmentsPerWindow = 6,
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+            QueueLimit = 0
+        });
+    });
+    options.AddPolicy(FamilyApiEndpoints.FamilyPairRateLimitPolicy, httpContext =>
+    {
+        var partitionKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "pair";
+        return RateLimitPartition.GetFixedWindowLimiter(partitionKey, _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 10,
+            Window = TimeSpan.FromMinutes(1),
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+            QueueLimit = 0
+        });
+    });
 });
 
 builder.Services.AddSingleton(settings);
 builder.Services.AddSingleton(enforcement);
 builder.Services.AddSingleton(authentication);
 builder.Services.AddSingleton(lan);
+builder.Services.AddSingleton(targetDashboard);
 builder.Services.AddSingleton<IAccountManager>(_ => OperatingSystem.IsWindows()
     ? new WindowsAccountManager(enforcement) : new UnsupportedAccountManager());
 builder.Services.AddSingleton<IClock, SystemClock>();
@@ -120,6 +146,11 @@ builder.Services.AddSingleton<ISecurityAudit, FileSecurityAudit>();
 builder.Services.AddSingleton<ISecretStore>(_ => new CachingSecretStore(
     new DpapiSecretStore(authentication.SecretFile, secretScope),
     watchedFilePath: authentication.SecretFile));
+builder.Services.AddSingleton<IFamilyMemberStore>(services => new FamilyMemberStore(
+    services.GetRequiredService<IClock>(),
+    Path.Combine(settings.StateDirectory, "family-members.dpapi"),
+    secretScope,
+    services.GetRequiredService<ILogger<FamilyMemberStore>>()));
 builder.Services.AddSingleton<INonceStore>(services => new NonceStore(
     services.GetRequiredService<IClock>(),
     Path.Combine(settings.StateDirectory, "nonce-cache.json"),
@@ -161,5 +192,7 @@ app.UseRouting();
 app.UseRateLimiter();
 app.UseMiddleware<AuthenticationMiddleware>();
 app.MapFocusLockApi();
+app.MapFocusLockTargetApi(targetDashboard);
+app.MapFocusLockFamilyApi();
 app.MapFocusLockWebApp(lan.WebAppEnabled);
 await app.RunAsync();
