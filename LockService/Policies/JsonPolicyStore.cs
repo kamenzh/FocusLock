@@ -13,6 +13,9 @@ public sealed record PolicyDocument(
     DailyQuotaConfig DailyQuota,
     Dictionary<string, StoredDailyUsage> DailyUsage)
 {
+    public int SelfLockCount { get; set; }
+    public int TotalSelfLockMinutes { get; set; }
+
     public static PolicyDocument Default => new(
         1,
         SchedulePolicyConfig.Default,
@@ -52,7 +55,11 @@ public sealed class InMemoryPolicyStore : IPolicyStore
         doc.SchemaVersion,
         doc.Schedule with { RestrictedWindows = [.. doc.Schedule.RestrictedWindows] },
         doc.DailyQuota,
-        new Dictionary<string, StoredDailyUsage>(doc.DailyUsage, StringComparer.Ordinal));
+        new Dictionary<string, StoredDailyUsage>(doc.DailyUsage, StringComparer.Ordinal))
+    {
+        SelfLockCount = Math.Max(0, doc.SelfLockCount),
+        TotalSelfLockMinutes = Math.Max(0, doc.TotalSelfLockMinutes)
+    };
 }
 
 public sealed class JsonPolicyStore(ServiceSettings settings, ILogger<JsonPolicyStore>? logger = null) : IPolicyStore
@@ -81,7 +88,11 @@ public sealed class JsonPolicyStore(ServiceSettings settings, ILogger<JsonPolicy
             var quota = loaded.DailyQuota ?? DailyQuotaConfig.Default;
             var usage = SanitizeUsage(loaded.DailyUsage);
 
-            return new PolicyDocument(1, schedule, quota, usage);
+            return new PolicyDocument(1, schedule, quota, usage)
+            {
+                SelfLockCount = Math.Max(0, loaded.SelfLockCount),
+                TotalSelfLockMinutes = Math.Max(0, loaded.TotalSelfLockMinutes)
+            };
         }
         catch (FileNotFoundException) { return PolicyDocument.Default; }
         catch (DirectoryNotFoundException) { return PolicyDocument.Default; }
@@ -98,7 +109,11 @@ public sealed class JsonPolicyStore(ServiceSettings settings, ILogger<JsonPolicy
             1,
             document.Schedule ?? SchedulePolicyConfig.Default,
             document.DailyQuota ?? DailyQuotaConfig.Default,
-            SanitizeUsage(document.DailyUsage));
+            SanitizeUsage(document.DailyUsage))
+        {
+            SelfLockCount = Math.Max(0, document.SelfLockCount),
+            TotalSelfLockMinutes = Math.Max(0, document.TotalSelfLockMinutes)
+        };
 
         var bytes = JsonSerializer.SerializeToUtf8Bytes(pruned, JsonOptions);
         if (bytes.Length > MaxPolicyFileBytes)
