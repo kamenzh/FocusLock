@@ -43,10 +43,41 @@ function Assert-ValidLocalUsername {
 
 function Assert-NotReparsePoint {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Label)
-    if (-not (Test-Path -LiteralPath $Path)) { return }
-    $attrs = [IO.File]::GetAttributes($Path)
+    try {
+        $attrs = [IO.File]::GetAttributes($Path)
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        return
+    }
     if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         throw "Refusing to use reparse point / symbolic link for ${Label}: $Path"
+    }
+}
+
+function Assert-NoReparsePointsInPathChain {
+    param(
+        [Parameter(Mandatory)][string]$RootPath,
+        [Parameter(Mandatory)][string]$LeafPath,
+        [Parameter(Mandatory)][string]$Label
+    )
+
+    $normalizedRoot = $RootPath.TrimEnd('\')
+    $normalizedLeaf = $LeafPath.TrimEnd('\')
+    Assert-NotReparsePoint -Path $normalizedRoot -Label $Label
+
+    if ($normalizedLeaf.Equals($normalizedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        return
+    }
+
+    if (-not $normalizedLeaf.StartsWith($normalizedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Path '$LeafPath' is not contained within root '$RootPath' for ${Label}."
+    }
+
+    $relative = $normalizedLeaf.Substring($normalizedRoot.Length + 1)
+    $current = $normalizedRoot
+    foreach ($segment in ($relative -split '[\\/]+')) {
+        if ([string]::IsNullOrWhiteSpace($segment)) { continue }
+        $current = Join-Path $current $segment
+        Assert-NotReparsePoint -Path $current -Label $Label
     }
 }
 
@@ -109,19 +140,29 @@ function Copy-PublishedCompanionFiles {
             continue
         }
         $destPath = Join-Path $DestinationDir $item.Name
+        Assert-NotReparsePoint -Path $destPath -Label 'InstalledItem'
         if ($item.PSIsContainer) {
-            Copy-Item -LiteralPath $item.FullName -Destination $destPath -Recurse -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $destPath -PathType Container) {
+                foreach ($existingChild in @(Get-ChildItem -LiteralPath $destPath -Recurse -Force -ErrorAction Stop)) {
+                    Assert-NotReparsePoint -Path $existingChild.FullName -Label 'InstalledItem'
+                }
+            }
+            Copy-Item -LiteralPath $item.FullName -Destination $DestinationDir -Recurse -Force -ErrorAction Stop
         } else {
             Copy-Item -LiteralPath $item.FullName -Destination $destPath -Force -ErrorAction Stop
         }
     }
 }
 
-function Resolve-StartupFolderPath {
+function Resolve-StartupFolderInfo {
     param([string]$Username)
 
     if ([string]::IsNullOrWhiteSpace($Username)) {
-        return Assert-AbsolutePath -Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Startup') -Name 'AllUsersStartupDirectory'
+        $allUsersStartup = Assert-AbsolutePath -Path (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Startup') -Name 'AllUsersStartupDirectory'
+        return [PSCustomObject]@{
+            RootPath    = ''
+            StartupPath = $allUsersStartup
+        }
     }
 
     $account = New-Object Security.Principal.NTAccount($env:COMPUTERNAME, $Username)
@@ -138,9 +179,13 @@ function Resolve-StartupFolderPath {
 
     $profileProps = Get-ItemProperty -LiteralPath $profileRegPath -Name 'ProfileImagePath' -ErrorAction Stop
     $profileRoot = Assert-AbsolutePath -Path ([string]$profileProps.ProfileImagePath) -Name 'UserProfileDirectory'
-    Assert-NotReparsePoint -Path $profileRoot -Label 'UserProfileDirectory'
+    $startupDir = Assert-AbsolutePath -Path (Join-Path $profileRoot 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup') -Name 'UserStartupDirectory'
+    Assert-NoReparsePointsInPathChain -RootPath $profileRoot -LeafPath $startupDir -Label 'UserStartupDirectory'
 
-    return Assert-AbsolutePath -Path (Join-Path $profileRoot 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup') -Name 'UserStartupDirectory'
+    return [PSCustomObject]@{
+        RootPath    = $profileRoot
+        StartupPath = $startupDir
+    }
 }
 
 function New-CompanionStartupShortcut {
@@ -148,12 +193,24 @@ function New-CompanionStartupShortcut {
         [Parameter(Mandatory)][string]$ShortcutPath,
         [Parameter(Mandatory)][string]$TargetExePath,
         [Parameter(Mandatory)][string]$WorkingDirectory,
-        [bool]$LaunchMinimized
+        [bool]$LaunchMinimized,
+        [string]$AncestorRootPath = ''
     )
 
     $startupDir = Split-Path -Path $ShortcutPath -Parent
+    if (-not [string]::IsNullOrWhiteSpace($AncestorRootPath)) {
+        Assert-NoReparsePointsInPathChain -RootPath $AncestorRootPath -LeafPath $startupDir -Label 'StartupDirectory'
+    } else {
+        Assert-NotReparsePoint -Path $startupDir -Label 'StartupDirectory'
+    }
+
     [IO.Directory]::CreateDirectory($startupDir) | Out-Null
-    Assert-NotReparsePoint -Path $startupDir -Label 'StartupDirectory'
+
+    if (-not [string]::IsNullOrWhiteSpace($AncestorRootPath)) {
+        Assert-NoReparsePointsInPathChain -RootPath $AncestorRootPath -LeafPath $startupDir -Label 'StartupDirectory'
+    } else {
+        Assert-NotReparsePoint -Path $startupDir -Label 'StartupDirectory'
+    }
     Assert-NotReparsePoint -Path $ShortcutPath -Label 'StartupShortcut'
 
     $shell = New-Object -ComObject WScript.Shell
@@ -251,9 +308,13 @@ $localConfig = [ordered]@{
 }
 
 if ($PSCmdlet.ShouldProcess($localConfigPath, 'Write FocusLock Companion appsettings.Local.json')) {
+    Assert-NotReparsePoint -Path $resolvedInstallDir -Label 'InstallDirectory'
     [IO.Directory]::CreateDirectory($resolvedInstallDir) | Out-Null
+    Assert-NotReparsePoint -Path $resolvedInstallDir -Label 'InstallDirectory'
     $json = $localConfig | ConvertTo-Json -Depth 4
     $tempConfigPath = "$localConfigPath.tmp"
+    Assert-NotReparsePoint -Path $tempConfigPath -Label 'TempLocalConfig'
+    Assert-NotReparsePoint -Path $localConfigPath -Label 'LocalConfig'
     $utf8NoBom = New-Object Text.UTF8Encoding $false
     try {
         [IO.File]::WriteAllText($tempConfigPath, $json + "`r`n", $utf8NoBom)
@@ -271,14 +332,15 @@ if ($PSCmdlet.ShouldProcess($resolvedInstallDir, 'Apply read-only ACL for Users 
 }
 
 if (-not $SkipStartupShortcut) {
-    $startupFolder = Resolve-StartupFolderPath -Username $TargetUsername
-    $shortcutPath = Join-Path $startupFolder 'FocusLock Companion.lnk'
+    $startupInfo = Resolve-StartupFolderInfo -Username $TargetUsername
+    $shortcutPath = Join-Path $startupInfo.StartupPath 'FocusLock Companion.lnk'
     if ($PSCmdlet.ShouldProcess($shortcutPath, 'Create Windows Startup shortcut for FocusLock Companion')) {
         New-CompanionStartupShortcut `
             -ShortcutPath $shortcutPath `
             -TargetExePath $installedBinaryPath `
             -WorkingDirectory $resolvedInstallDir `
-            -LaunchMinimized $StartMinimized
+            -LaunchMinimized $StartMinimized `
+            -AncestorRootPath $startupInfo.RootPath
         Write-Host "Created Startup shortcut: $shortcutPath"
     }
 }

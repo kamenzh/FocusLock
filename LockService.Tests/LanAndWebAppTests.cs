@@ -417,12 +417,12 @@ public sealed class LanAndWebAppTests
 
         // Finding #18: HTTP 429 must be handled BEFORE reading/trusting body or requiring response signature.
         var idx429 = script.IndexOf("if (response.status === 429)", StringComparison.Ordinal);
-        var idxAuth = script.IndexOf("if (response.status === 401 || response.status === 403)", StringComparison.Ordinal);
+        var idxAuth = script.IndexOf("if (response.status === 401)", StringComparison.Ordinal);
         var idxBody = script.IndexOf("await response.arrayBuffer()", StringComparison.Ordinal);
         var idxSig = script.IndexOf("response.headers.get('X-FocusLock-Response-Signature')", StringComparison.Ordinal);
 
         Assert.True(idx429 >= 0, "Expected explicit 429 status check in signedApiRequest.");
-        Assert.True(idx429 < idxAuth, "429 check must occur before 401/403 authentication check.");
+        Assert.True(idx429 < idxAuth, "429 check must occur before 401 authentication check.");
         Assert.True(idx429 < idxBody, "429 check must occur before reading response body.");
         Assert.True(idx429 < idxSig, "429 check must occur before requiring X-FocusLock-Response-Signature.");
         Assert.Contains("class RateLimitError", script, StringComparison.Ordinal);

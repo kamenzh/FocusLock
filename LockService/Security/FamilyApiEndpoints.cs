@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Shared;
@@ -207,10 +209,10 @@ public static class FamilyApiEndpoints
             return Results.Ok(paired);
         }).RequireRateLimiting(FamilyPairRateLimitPolicy);
 
-        app.MapGet("/app/ca.cer", async (HttpContext httpContext, CancellationToken ct) =>
+        app.MapGet("/app/ca.cer", (HttpContext httpContext) =>
         {
             var lan = httpContext.RequestServices.GetService<LanSecuritySettings>();
-            if (lan is null || !lan.WebAppEnabled || string.IsNullOrWhiteSpace(lan.TrustedClientCaPath))
+            if (lan is null || !lan.Enabled || !lan.WebAppEnabled || string.IsNullOrWhiteSpace(lan.TrustedClientCaPath))
             {
                 return Results.NotFound();
             }
@@ -223,25 +225,32 @@ public static class FamilyApiEndpoints
 
             try
             {
-                await using var stream = File.OpenRead(caPath);
-                if (stream.Length is < 1 or > MaxCaCertificateBytes)
+                if ((File.GetAttributes(caPath) & FileAttributes.ReparsePoint) != 0)
                 {
                     return Results.NotFound();
                 }
 
-                var bytes = new byte[checked((int)stream.Length)];
-                await stream.ReadExactlyAsync(bytes, ct);
+                var fileInfo = new FileInfo(caPath);
+                if (fileInfo.Length is < 1 or > MaxCaCertificateBytes)
+                {
+                    return Results.NotFound();
+                }
+
+                using var cert = X509CertificateLoader.LoadCertificateFromFile(caPath);
+                var derBytes = cert.Export(X509ContentType.Cert);
 
                 httpContext.Response.Headers["Content-Disposition"] = "attachment; filename=\"focuslock-ca.cer\"";
                 httpContext.Response.Headers["X-Content-Type-Options"] = "nosniff";
+                httpContext.Response.Headers["X-Frame-Options"] = "DENY";
+                httpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
                 httpContext.Response.Headers["Cache-Control"] = "no-cache";
-                return Results.Bytes(bytes, "application/x-x509-ca-cert");
+                return Results.Bytes(derBytes, "application/x-x509-ca-cert");
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or CryptographicException)
             {
                 return Results.NotFound();
             }
-        });
+        }).RequireRateLimiting(ApiEndpoints.ProtectedApiRateLimitPolicy);
     }
 
     private static async Task<(T? Value, IResult? Error)> ReadJsonBodyAsync<T>(

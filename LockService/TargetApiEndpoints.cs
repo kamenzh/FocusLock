@@ -108,7 +108,9 @@ public static class TargetApiEndpoints
             return false;
 
         var lanSettings = context.RequestServices.GetService<LanSecuritySettings>();
-        if (lanSettings is { Enabled: true } && context.Connection.LocalPort == lanSettings.HttpsPort)
+        if (lanSettings is { Enabled: true } &&
+            (context.Connection.LocalPort == lanSettings.HttpsPort ||
+             (lanSettings.FamilyPortalEnabled && context.Connection.LocalPort == lanSettings.FamilyHttpsPort)))
             return false;
 
         var remoteIp = context.Connection.RemoteIpAddress;

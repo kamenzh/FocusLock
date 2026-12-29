@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading.RateLimiting;
 using FocusLock.Client;
 using FocusLock.Security;
 using LockService;
@@ -13,6 +14,8 @@ using LockService.Policies;
 using LockService.Security;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
@@ -399,19 +402,137 @@ public sealed class FamilyAuthAndPairingTests
     }
 
     [Fact]
+    public async Task FocusLockApiClientRejectsUnsignedOrTampered403AndAcceptsSigned403AsApiFailure()
+    {
+        var key = RandomNumberGenerator.GetBytes(32);
+        var secrets = new StaticKeySecretStore(key);
+        var clock = new SecurityTestClock();
+
+        // 1. Unsigned forged 403 -> MUST throw ApiFailureKind.Authentication (never trust forged message).
+        using (var unsignedHttp = new HttpClient(new StubHttpHandler(_ =>
+        {
+            var resp = new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent("""{"success":false,"message":"Forged 403 message"}""", Encoding.UTF8, "application/json")
+            };
+            return resp;
+        }))
+        { BaseAddress = new Uri("http://localhost") })
+        {
+            var client = new FocusLockApiClient(unsignedHttp, secrets, () => clock.UtcNow, memberId: "fm_test");
+            var ex = await Assert.ThrowsAsync<FocusLockApiException>(() => client.UnlockAsync());
+            Assert.Equal(ApiFailureKind.Authentication, ex.Kind);
+            Assert.Equal(HttpStatusCode.Forbidden, ex.StatusCode);
+            Assert.DoesNotContain("Forged 403", ex.Message, StringComparison.Ordinal);
+        }
+
+        // 2. Tampered signature on 403 -> MUST throw ApiFailureKind.Authentication.
+        using (var badSigHttp = new HttpClient(new StubHttpHandler(_ =>
+        {
+            var resp = new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent("""{"success":false,"message":"Tampered 403"}""", Encoding.UTF8, "application/json")
+            };
+            resp.Headers.Add(RequestSigning.ResponseSignatureHeader, Convert.ToBase64String(new byte[32]));
+            return resp;
+        }))
+        { BaseAddress = new Uri("http://localhost") })
+        {
+            var client = new FocusLockApiClient(badSigHttp, secrets, () => clock.UtcNow, memberId: "fm_test");
+            var ex = await Assert.ThrowsAsync<FocusLockApiException>(() => client.UnlockAsync());
+            Assert.Equal(ApiFailureKind.Authentication, ex.Kind);
+            Assert.Equal(HttpStatusCode.Forbidden, ex.StatusCode);
+        }
+
+        // 3. Validly HMAC-signed 403 -> MUST throw ApiFailureKind.Api with StatusCode.Forbidden and verified message.
+        using (var signedHttp = new HttpClient(new StubHttpHandler(req =>
+        {
+            var nonce = Assert.Single(req.Headers.GetValues(RequestSigning.NonceHeader));
+            var bodyBytes = Encoding.UTF8.GetBytes("""{"success":false,"message":"Role 'Locker' is not permitted to perform this action."}""");
+            var sig = Convert.ToBase64String(RequestSigning.SignResponse(key, 403, nonce, bodyBytes));
+            var resp = new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new ByteArrayContent(bodyBytes)
+            };
+            resp.Content.Headers.ContentType = new("application/json");
+            resp.Headers.Add(RequestSigning.ResponseSignatureHeader, sig);
+            return resp;
+        }))
+        { BaseAddress = new Uri("http://localhost") })
+        {
+            var client = new FocusLockApiClient(signedHttp, secrets, () => clock.UtcNow, memberId: "fm_test");
+            var ex = await Assert.ThrowsAsync<FocusLockApiException>(() => client.UnlockAsync());
+            Assert.Equal(ApiFailureKind.Api, ex.Kind);
+            Assert.Equal(HttpStatusCode.Forbidden, ex.StatusCode);
+            Assert.Equal("Role 'Locker' is not permitted to perform this action.", ex.Message);
+        }
+    }
+
+    [Fact]
+    public async Task LockerRoleCannotShortenPendingAdminGraceLockViaLockAsync()
+    {
+        await using var f = await FamilyApiFixture.StartAsync(gracePeriodSeconds: 60, activeTargetSession: true);
+        var lockerPair = await f.CreateAndPairAsync("Sibling Locker", FamilyRoles.Locker);
+        var lockerClient = f.CreateMemberClient(lockerPair);
+
+        // Admin starts a 120-minute lock with a 60s grace countdown.
+        var adminGrace = await f.MasterClient.LockAsync(120, immediate: false);
+        Assert.True(adminGrace.GraceWarningActive);
+        Assert.Equal(60, adminGrace.GraceRemainingSeconds);
+
+        // Locker attempts to overwrite/shorten the pending grace lock to 1 minute (non-immediate).
+        f.Clock.UtcNow += TimeSpan.FromSeconds(15);
+        var lockerGrace = await lockerClient.LockAsync(1, immediate: false);
+        Assert.True(lockerGrace.GraceWarningActive);
+        Assert.Equal(45, lockerGrace.GraceRemainingSeconds);
+
+        // Advance past grace and reconcile -> full 120 minutes MUST be enforced, NOT 1 minute!
+        f.Clock.UtcNow += TimeSpan.FromSeconds(45);
+        await f.Manager.ReconcileAsync();
+        var enforced = await f.MasterClient.GetStatusAsync();
+        Assert.True(enforced.Locked);
+        Assert.False(enforced.GraceWarningActive);
+        Assert.Equal(f.Clock.UtcNow.AddMinutes(120), enforced.LockUntilUtc);
+
+        // Reset and verify Locker also cannot shorten a pending 120m grace lock via immediate: true!
+        await f.MasterClient.UnlockAsync();
+        var adminGrace2 = await f.MasterClient.LockAsync(120, immediate: false);
+        Assert.True(adminGrace2.GraceWarningActive);
+
+        var lockerImmediate = await lockerClient.LockAsync(1, immediate: true);
+        Assert.True(lockerImmediate.Locked);
+        Assert.False(lockerImmediate.GraceWarningActive);
+        Assert.Equal(f.Clock.UtcNow.AddMinutes(120), lockerImmediate.LockUntilUtc);
+    }
+
+    [Fact]
     public async Task PublicCaCertificateEndpointServesCaWhenEnabledAndReturns404Otherwise()
     {
         using var temp = new TempDir();
-        var caPath = Path.Combine(temp.Path, "focuslock-ca.cer");
-        var caBytes = Encoding.ASCII.GetBytes("-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n");
-        await File.WriteAllBytesAsync(caPath, caBytes);
+        using var rsa = RSA.Create(2048);
+        var caReq = new CertificateRequest("CN=FocusLock Test Root CA", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        caReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        using var caCert = caReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+        var expectedDer = caCert.Export(X509ContentType.Cert);
 
-        // Enabled + existing CA file -> 200 with exact headers and bytes.
+        var caDerPath = Path.Combine(temp.Path, "focuslock-ca.cer");
+        await File.WriteAllBytesAsync(caDerPath, expectedDer);
+
+        var caPemPath = Path.Combine(temp.Path, "focuslock-ca.pem");
+        await File.WriteAllTextAsync(caPemPath, caCert.ExportCertificatePem());
+
+        var invalidCertPath = Path.Combine(temp.Path, "invalid-ca.cer");
+        await File.WriteAllTextAsync(invalidCertPath, "-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n");
+
+        var pfxPath = Path.Combine(temp.Path, "private-key.pfx");
+        await File.WriteAllBytesAsync(pfxPath, caCert.Export(X509ContentType.Pfx, "test-secret"));
+
+        // Enabled + valid DER CA file -> 200 with exact security headers and public DER bytes.
         await using (var enabledHost = await FamilyApiFixture.StartAsync(new LanSecuritySettings
         {
             Enabled = true,
             WebAppEnabled = true,
-            TrustedClientCaPath = caPath,
+            TrustedClientCaPath = caDerPath,
             FamilyPortalEnabled = true,
             FamilyHttpsPort = 42833
         }))
@@ -421,7 +542,34 @@ public sealed class FamilyAuthAndPairingTests
             Assert.Equal("application/x-x509-ca-cert", resp.Content.Headers.ContentType?.MediaType);
             Assert.Equal("attachment; filename=\"focuslock-ca.cer\"", Assert.Single(resp.Content.Headers.GetValues("Content-Disposition")));
             Assert.Equal("nosniff", Assert.Single(resp.Headers.GetValues("X-Content-Type-Options")));
-            Assert.Equal(caBytes, await resp.Content.ReadAsByteArrayAsync());
+            Assert.Equal("DENY", Assert.Single(resp.Headers.GetValues("X-Frame-Options")));
+            Assert.Equal("no-referrer", Assert.Single(resp.Headers.GetValues("Referrer-Policy")));
+            Assert.Equal(expectedDer, await resp.Content.ReadAsByteArrayAsync());
+        }
+
+        // Enabled + PEM CA file -> 200 re-exported strictly as public DER X.509 bytes.
+        await using (var pemHost = await FamilyApiFixture.StartAsync(new LanSecuritySettings
+        {
+            Enabled = true,
+            WebAppEnabled = true,
+            TrustedClientCaPath = caPemPath
+        }))
+        {
+            using var resp = await pemHost.Http.GetAsync("/app/ca.cer");
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            Assert.Equal(expectedDer, await resp.Content.ReadAsByteArrayAsync());
+        }
+
+        // Lan.Enabled = false (even when WebAppEnabled = true) -> 404.
+        await using (var lanDisabledHost = await FamilyApiFixture.StartAsync(new LanSecuritySettings
+        {
+            Enabled = false,
+            WebAppEnabled = true,
+            TrustedClientCaPath = caDerPath
+        }))
+        {
+            using var resp = await lanDisabledHost.Http.GetAsync("/app/ca.cer");
+            Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
         }
 
         // WebAppEnabled = false -> 404.
@@ -429,7 +577,7 @@ public sealed class FamilyAuthAndPairingTests
         {
             Enabled = true,
             WebAppEnabled = false,
-            TrustedClientCaPath = caPath
+            TrustedClientCaPath = caDerPath
         }))
         {
             using var resp = await disabledHost.Http.GetAsync("/app/ca.cer");
@@ -446,6 +594,48 @@ public sealed class FamilyAuthAndPairingTests
         {
             using var resp = await missingCaHost.Http.GetAsync("/app/ca.cer");
             Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        }
+
+        // Invalid/non-certificate file -> 404.
+        await using (var invalidHost = await FamilyApiFixture.StartAsync(new LanSecuritySettings
+        {
+            Enabled = true,
+            WebAppEnabled = true,
+            TrustedClientCaPath = invalidCertPath
+        }))
+        {
+            using var resp = await invalidHost.Http.GetAsync("/app/ca.cer");
+            Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        }
+
+        // PFX containing a private key -> 404 (never leaks private key material).
+        await using (var pfxHost = await FamilyApiFixture.StartAsync(new LanSecuritySettings
+        {
+            Enabled = true,
+            WebAppEnabled = true,
+            TrustedClientCaPath = pfxPath
+        }))
+        {
+            using var resp = await pfxHost.Http.GetAsync("/app/ca.cer");
+            Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+        }
+
+        // Rate limiting is applied to /app/ca.cer -> 429 after permit limit is exceeded.
+        await using (var rateLimitedHost = await FamilyApiFixture.StartAsync(
+            new LanSecuritySettings
+            {
+                Enabled = true,
+                WebAppEnabled = true,
+                TrustedClientCaPath = caDerPath
+            },
+            rateLimitPermitLimit: 2))
+        {
+            using var r1 = await rateLimitedHost.Http.GetAsync("/app/ca.cer");
+            using var r2 = await rateLimitedHost.Http.GetAsync("/app/ca.cer");
+            using var r3 = await rateLimitedHost.Http.GetAsync("/app/ca.cer");
+            Assert.Equal(HttpStatusCode.OK, r1.StatusCode);
+            Assert.Equal(HttpStatusCode.OK, r2.StatusCode);
+            Assert.Equal(HttpStatusCode.TooManyRequests, r3.StatusCode);
         }
     }
 
@@ -529,6 +719,19 @@ public sealed class FamilyAuthAndPairingTests
         Assert.Contains("$FamilyPort", content, StringComparison.Ordinal);
         Assert.Contains("FocusLock-LAN-Family-HTTPS-Private", content, StringComparison.Ordinal);
 
+        // Disable and Status must unconditionally check/remove $familyRuleId regardless of -FamilyPort.
+        var switchIdx = content.IndexOf("switch ($Action)", StringComparison.Ordinal);
+        Assert.True(switchIdx > 0);
+        var disableIdx = content.IndexOf("'Disable'", switchIdx, StringComparison.Ordinal);
+        var statusIdx = content.IndexOf("'Status'", disableIdx, StringComparison.Ordinal);
+        Assert.True(disableIdx > switchIdx && statusIdx > disableIdx);
+        var disableBlock = content[disableIdx..statusIdx];
+        var statusBlock = content[statusIdx..];
+        Assert.Contains("Disable-FocusLockFirewallRule -Name $familyRuleId", disableBlock, StringComparison.Ordinal);
+        Assert.DoesNotContain("$FamilyPort", disableBlock, StringComparison.Ordinal);
+        Assert.Contains("Show-FocusLockFirewallRuleStatus -Name $familyRuleId", statusBlock, StringComparison.Ordinal);
+        Assert.DoesNotContain("$FamilyPort", statusBlock, StringComparison.Ordinal);
+
         var escaped = scriptPath.Replace("'", "''", StringComparison.Ordinal);
         var command =
             "$tokens = $null; $errors = $null; " +
@@ -558,8 +761,14 @@ public sealed class FamilyAuthAndPairingTests
     private static async Task AssertForbiddenAsync(Func<Task> action)
     {
         var ex = await Assert.ThrowsAsync<FocusLockApiException>(action);
-        Assert.Equal(ApiFailureKind.Authentication, ex.Kind);
+        Assert.Equal(ApiFailureKind.Api, ex.Kind);
         Assert.Equal(HttpStatusCode.Forbidden, ex.StatusCode);
+    }
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(responder(request));
     }
 
     private static string FindRepoRoot()
@@ -615,18 +824,45 @@ public sealed class FamilyAuthAndPairingTests
         public WebApplication App { get; private set; } = null!;
         public HttpClient Http { get; private set; } = null!;
         public FocusLockApiClient MasterClient { get; private set; } = null!;
+        public LockManager Manager { get; private set; } = null!;
 
         private FamilyApiFixture()
         {
             FamilyStore = new FamilyMemberStore(Clock);
         }
 
-        public static async Task<FamilyApiFixture> StartAsync(LanSecuritySettings? lanSettings = null)
+        public static async Task<FamilyApiFixture> StartAsync(
+            LanSecuritySettings? lanSettings = null,
+            int gracePeriodSeconds = 0,
+            bool activeTargetSession = false,
+            int? rateLimitPermitLimit = null)
         {
             var f = new FamilyApiFixture();
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
             builder.Logging.ClearProviders();
             builder.WebHost.UseTestServer();
+
+            if (rateLimitPermitLimit is int limit)
+            {
+                builder.Services.AddRateLimiter(options =>
+                {
+                    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                    options.AddPolicy(ApiEndpoints.ProtectedApiRateLimitPolicy, _ =>
+                        RateLimitPartition.GetFixedWindowLimiter("family-test", _ => new FixedWindowRateLimiterOptions
+                        {
+                            PermitLimit = limit,
+                            Window = TimeSpan.FromMinutes(1),
+                            QueueLimit = 0
+                        }));
+                    options.AddPolicy(FamilyApiEndpoints.FamilyPairRateLimitPolicy, _ =>
+                        RateLimitPartition.GetFixedWindowLimiter("family-pair-test", _ => new FixedWindowRateLimiterOptions
+                        {
+                            PermitLimit = limit,
+                            Window = TimeSpan.FromMinutes(1),
+                            QueueLimit = 0
+                        }));
+                });
+            }
 
             builder.Services.AddSingleton<IClock>(f.Clock);
             builder.Services.AddSingleton<ISecretStore>(f.MasterSecrets);
@@ -645,17 +881,23 @@ public sealed class FamilyAuthAndPairingTests
             var policyStore = new InMemoryPolicyStore();
             var usageTracker = new UsageTracker(policyStore);
             builder.Services.AddSingleton(usageTracker);
-            builder.Services.AddSingleton(new LockManager(
+            f.Manager = new LockManager(
                 f.Clock,
                 new MemoryLockStateStore(),
                 new AccountEnforcementSettings { Enabled = true, DryRun = false, TargetUsername = "FocusLockTest" },
-                new FakeAccounts(),
+                new FakeAccounts(activeTargetSession),
                 audit: f.Audit,
-                usage: usageTracker));
+                usage: usageTracker,
+                gracePeriodSeconds: gracePeriodSeconds);
+            builder.Services.AddSingleton(f.Manager);
 
             f.App = builder.Build();
-            await f.App.Services.GetRequiredService<LockManager>().InitializeAsync();
+            await f.Manager.InitializeAsync();
             f.App.UseRouting();
+            if (rateLimitPermitLimit is not null)
+            {
+                f.App.UseRateLimiter();
+            }
             f.App.UseMiddleware<AuthenticationMiddleware>();
             f.App.MapFocusLockApi();
             f.App.MapFocusLockFamilyApi();
@@ -740,12 +982,13 @@ public sealed class FamilyAuthAndPairingTests
         public Task SaveAsync(LockState newState, CancellationToken ct) { state = newState; return Task.CompletedTask; }
     }
 
-    private sealed class FakeAccounts : IAccountManager
+    private sealed class FakeAccounts(bool hasActiveSession = false) : IAccountManager
     {
         private const string Sid = "S-1-5-21-1-2-3-1001";
         private bool enabled = true;
         public AccountDetails GetTargetAccount() => new("FocusLockTest", Sid, true, enabled, false, false, false);
-        public IReadOnlyList<AccountSession> GetInteractiveSessions() => [];
+        public IReadOnlyList<AccountSession> GetInteractiveSessions() =>
+            hasActiveSession ? [new(4, Sid)] : [];
         public void DisableTarget(string expectedSid) => enabled = false;
         public void EnableTarget(string expectedSid) => enabled = true;
         public void LogOffTargetSession(int sessionId, string expectedSid) { }

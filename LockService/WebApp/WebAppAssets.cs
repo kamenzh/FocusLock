@@ -1865,33 +1865,14 @@ self.addEventListener('fetch', (event) => {
           );
         }
 
-        if (response.status === 401 || response.status === 403) {
-          if (response.status === 403) {
-            let serverMsg = '';
-            try {
-              const forbiddenText = await response.text();
-              if (forbiddenText) {
-                const parsed403 = JSON.parse(forbiddenText);
-                if (parsed403 && typeof parsed403.message === 'string' && parsed403.message.trim()) {
-                  serverMsg = parsed403.message.trim();
-                }
-              }
-            } catch {
-              // Ignore non-JSON 403 responses
-            }
-            const roleName = getCurrentRole();
-            throw new PermissionError(
-              serverMsg || ('Your role (' + roleName + ') is not permitted to perform this action.')
-            );
-          }
-
+        if (response.status === 401) {
           setConnectionState('auth', 'Auth Failed');
           throw new Error('Authentication failed. Verify your credentials, access status, and device clock.');
         }
 
         const responseBytes = new Uint8Array(await response.arrayBuffer());
 
-        // Verify X-FocusLock-Response-Signature before trusting any response payload
+        // Verify X-FocusLock-Response-Signature before trusting any response payload (including 403 Forbidden)
         const suppliedSigHeader = response.headers.get('X-FocusLock-Response-Signature');
         if (!suppliedSigHeader) {
           throw new Error('Server response missing X-FocusLock-Response-Signature header.');
@@ -1940,11 +1921,23 @@ self.addEventListener('fetch', (event) => {
           try {
             parsed = JSON.parse(text);
           } catch {
-            if (!response.ok) {
+            if (!response.ok && response.status !== 403) {
               throw new Error('Request failed with HTTP ' + response.status + '.');
             }
-            throw new Error('Service returned invalid JSON.');
+            if (response.ok) {
+              throw new Error('Service returned invalid JSON.');
+            }
           }
+        }
+
+        if (response.status === 403) {
+          const roleName = getCurrentRole();
+          const serverMsg = parsed && typeof parsed.message === 'string' && parsed.message.trim()
+            ? parsed.message.trim()
+            : '';
+          throw new PermissionError(
+            serverMsg || ('Your role (' + roleName + ') is not permitted to perform this action.')
+          );
         }
 
         if (!response.ok) {
