@@ -3,7 +3,7 @@ namespace LockService.WebApp;
 public static class WebAppEndpoints
 {
     public const string ContentSecurityPolicy =
-        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; worker-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
 
     public static WebApplication MapFocusLockWebApp(this WebApplication app, bool enabled = true)
     {
@@ -28,6 +28,7 @@ public static class WebAppEndpoints
         app.MapGet("/app/sw.js", (HttpContext context) =>
         {
             ApplySecurityHeaders(context.Response, "no-cache");
+            context.Response.Headers["Service-Worker-Allowed"] = "/app";
             return Results.Text(WebAppAssets.ServiceWorkerJs, "application/javascript; charset=utf-8");
         });
 

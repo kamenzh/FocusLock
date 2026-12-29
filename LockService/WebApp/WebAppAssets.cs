@@ -1196,7 +1196,19 @@ self.addEventListener('fetch', (event) => {
       const KEY_STORAGE = 'focuslock_shared_key';
       const THEME_STORAGE = 'focuslock_theme';
       const RING_CIRCUMFERENCE = 2 * Math.PI * 96;
+      const BASE_POLL_MS = 5000;
+      const MAX_POLL_BACKOFF_MS = 60000;
       const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+      class RateLimitError extends Error {
+        constructor(message, retryAfterSeconds) {
+          super(message);
+          this.name = 'RateLimitError';
+          this.code = 'RATE_LIMITED';
+          this.isRateLimit = true;
+          this.retryAfterSeconds = retryAfterSeconds;
+        }
+      }
 
       const state = {
         activeTab: 'control',
@@ -1210,6 +1222,9 @@ self.addEventListener('fetch', (event) => {
         audit: null,
         auditFilter: 'all',
         pollHandle: null,
+        pollDelayMs: BASE_POLL_MS,
+        rateLimitedUntil: 0,
+        lastRateLimitToastAt: 0,
         tickHandle: null
       };
 
@@ -1325,6 +1340,25 @@ self.addEventListener('fetch', (event) => {
 
         const response = await fetch(path, init);
 
+        if (response.status === 429) {
+          const retryAfterRaw = response.headers.get('Retry-After');
+          const retryAfterSec = retryAfterRaw && /^\d+$/.test(retryAfterRaw.trim())
+            ? Math.min(60, Math.max(5, parseInt(retryAfterRaw.trim(), 10)))
+            : null;
+          const nextDelayMs = retryAfterSec !== null
+            ? retryAfterSec * 1000
+            : Math.min(MAX_POLL_BACKOFF_MS, Math.max(state.pollDelayMs * 2, 10000));
+          state.pollDelayMs = nextDelayMs;
+          state.rateLimitedUntil = Date.now() + nextDelayMs;
+          scheduleNextPoll(nextDelayMs);
+          setConnectionState('warn', 'Rate Limited');
+          const waitSeconds = Math.ceil(nextDelayMs / 1000);
+          throw new RateLimitError(
+            'Rate limit reached. Slowing automatic refresh for ' + waitSeconds + 's — please wait a moment.',
+            waitSeconds
+          );
+        }
+
         if (response.status === 401 || response.status === 403) {
           setConnectionState('auth', 'Auth Failed');
           throw new Error('Authentication failed. Verify your shared secret and device clock.');
@@ -1368,6 +1402,11 @@ self.addEventListener('fetch', (event) => {
           throw new Error('Server response signature verification failed — refusing untrusted response.');
         }
 
+        if (state.pollDelayMs !== BASE_POLL_MS || state.rateLimitedUntil !== 0) {
+          state.pollDelayMs = BASE_POLL_MS;
+          state.rateLimitedUntil = 0;
+          scheduleNextPoll(BASE_POLL_MS);
+        }
         setConnectionState('ok', 'Connected');
 
         const text = decoder.decode(responseBytes);
@@ -1395,7 +1434,7 @@ self.addEventListener('fetch', (event) => {
 
       function setConnectionState(kind, label) {
         const pill = $('connPill');
-        pill.className = 'pill ' + (kind === 'ok' ? 'ok' : kind === 'auth' ? 'warn' : kind === 'err' ? 'danger' : '');
+        pill.className = 'pill ' + (kind === 'ok' ? 'ok' : (kind === 'auth' || kind === 'warn') ? 'warn' : kind === 'err' ? 'danger' : '');
         $('connText').textContent = label;
       }
 
@@ -1420,7 +1459,7 @@ self.addEventListener('fetch', (event) => {
         const circle = $('ringProgress');
         if (!st) {
           circle.style.strokeDashoffset = '0';
-          circle.className = 'ring-progress unlocked';
+          circle.setAttribute('class', 'ring-progress unlocked');
           $('ringState').textContent = 'IDLE';
           $('ringTime').textContent = '00:00:00';
           $('ringMeta').textContent = 'Waiting for status';
@@ -1431,7 +1470,7 @@ self.addEventListener('fetch', (event) => {
           const total = Math.max(1, st.configuredGraceSeconds || 60);
           const ratio = Math.min(1, Math.max(0, state.localGraceSeconds / total));
           circle.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - ratio));
-          circle.className = 'ring-progress grace';
+          circle.setAttribute('class', 'ring-progress grace');
           $('ringState').textContent = 'GRACE WARNING';
           $('ringTime').textContent = formatHms(state.localGraceSeconds);
           $('ringMeta').textContent = 'Account locks when countdown ends';
@@ -1442,7 +1481,7 @@ self.addEventListener('fetch', (event) => {
           const total = Math.max(1, state.lockTotalSeconds, state.localRemainingSeconds);
           const ratio = state.localRemainingSeconds > 0 ? Math.min(1, state.localRemainingSeconds / total) : 1;
           circle.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - ratio));
-          circle.className = 'ring-progress locked';
+          circle.setAttribute('class', 'ring-progress locked');
           $('ringState').textContent = 'LOCKED';
           $('ringTime').textContent = state.localRemainingSeconds > 0 ? formatHms(state.localRemainingSeconds) : 'ACTIVE';
           $('ringMeta').textContent = st.lockUntilUtc
@@ -1452,7 +1491,7 @@ self.addEventListener('fetch', (event) => {
         }
 
         circle.style.strokeDashoffset = '0';
-        circle.className = 'ring-progress unlocked';
+        circle.setAttribute('class', 'ring-progress unlocked');
         $('ringState').textContent = 'UNLOCKED';
         $('ringTime').textContent = '00:00:00';
         $('ringMeta').textContent = st.targetUsername ? 'Target: ' + st.targetUsername : 'Ready to lock';
@@ -1564,6 +1603,14 @@ self.addEventListener('fetch', (event) => {
           const st = await signedApiRequest('GET', '/api/status');
           renderStatus(st);
         } catch (err) {
+          if (err && err.isRateLimit) {
+            const now = Date.now();
+            if (!silent || now - state.lastRateLimitToastAt >= 15000) {
+              state.lastRateLimitToastAt = now;
+              showToast(err.message, 'err');
+            }
+            return;
+          }
           if (!silent) showToast(err.message, 'err');
           if (err.message.indexOf('Authentication') === -1) {
             setConnectionState('err', 'Offline');
@@ -1633,7 +1680,9 @@ self.addEventListener('fetch', (event) => {
 
       function renderScheduleEditor() {
         $('scheduleEnabledChk').checked = !!state.schedule.enabled;
-        $('scheduleTzInput').value = state.schedule.timeZoneId || 'UTC';
+        $('scheduleTzInput').value = state.schedule.timeZoneId !== undefined && state.schedule.timeZoneId !== null
+          ? state.schedule.timeZoneId
+          : 'UTC';
         const list = $('scheduleWindowsList');
         list.textContent = '';
 
@@ -2013,6 +2062,20 @@ self.addEventListener('fetch', (event) => {
         $('themeBtn').textContent = theme === 'dark' ? 'Light' : 'Dark';
       }
 
+      function scheduleNextPoll(delayMs) {
+        if (state.pollHandle) clearTimeout(state.pollHandle);
+        const waitMs = Math.max(BASE_POLL_MS, delayMs || state.pollDelayMs || BASE_POLL_MS);
+        state.pollHandle = setTimeout(async () => {
+          state.pollHandle = null;
+          if (state.cryptoKey && document.visibilityState === 'visible' && Date.now() >= state.rateLimitedUntil) {
+            await loadStatus(true);
+          }
+          if (!state.pollHandle) {
+            scheduleNextPoll(state.pollDelayMs);
+          }
+        }, waitMs);
+      }
+
       function startTimers() {
         if (state.tickHandle) clearInterval(state.tickHandle);
         state.tickHandle = setInterval(() => {
@@ -2026,12 +2089,7 @@ self.addEventListener('fetch', (event) => {
           }
         }, 1000);
 
-        if (state.pollHandle) clearInterval(state.pollHandle);
-        state.pollHandle = setInterval(() => {
-          if (state.cryptoKey && document.visibilityState === 'visible') {
-            loadStatus(true);
-          }
-        }, 5000);
+        scheduleNextPoll(state.pollDelayMs);
       }
 
       async function init() {
@@ -2080,6 +2138,15 @@ self.addEventListener('fetch', (event) => {
         $('quotaTabBonus15').addEventListener('click', () => grantBonus(15));
         $('quotaTabBonus30').addEventListener('click', () => grantBonus(30));
 
+        $('scheduleEnabledChk').addEventListener('change', (e) => {
+          state.schedule.enabled = !!e.target.checked;
+        });
+        $('scheduleTzInput').addEventListener('input', (e) => {
+          state.schedule.timeZoneId = e.target.value;
+        });
+        $('scheduleTzInput').addEventListener('change', (e) => {
+          state.schedule.timeZoneId = e.target.value;
+        });
         $('reloadScheduleBtn').addEventListener('click', loadSchedule);
         $('addWindowBtn').addEventListener('click', () => {
           state.schedule.restrictedWindows.push({ day: 1, startTime: '21:00', endTime: '07:00' });
@@ -2118,7 +2185,14 @@ self.addEventListener('fetch', (event) => {
         }
 
         if ('serviceWorker' in navigator) {
-          navigator.serviceWorker.register('/app/sw.js', { scope: '/app' }).catch(() => {});
+          navigator.serviceWorker.register('/app/sw.js', { scope: '/app' }).catch((err) => {
+            const detail = err && err.message ? err.message : String(err || 'Unknown error');
+            console.warn('FocusLock service worker registration failed:', err);
+            const note = $('enforcementNote');
+            if (note) {
+              note.textContent = 'Offline shell unavailable (' + detail + '). Live console commands remain signed and verified.';
+            }
+          });
         }
       }
 
