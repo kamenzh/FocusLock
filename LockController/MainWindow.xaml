@@ -453,7 +453,7 @@
                     <TextBlock Text="Today's Daily Allowance" FontSize="14.5" FontWeight="SemiBold" HorizontalAlignment="Left"/>
                     <TextBlock Text="{Binding Quota.TodaySummaryText}" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource AccentSoftTextBrush}" HorizontalAlignment="Right"/>
                   </Grid>
-                  <ProgressBar Minimum="0" Maximum="100" Value="{Binding Quota.UsagePercentage}" Margin="0,0,0,8">
+                  <ProgressBar Minimum="0" Maximum="100" Value="{Binding Quota.UsagePercentage, Mode=OneWay}" Margin="0,0,0,8">
                     <ProgressBar.Style>
                       <Style TargetType="ProgressBar" BasedOn="{StaticResource FluentProgressBarStyle}">
                         <Style.Triggers>
@@ -725,7 +725,7 @@
                     <TextBlock Text="Today's Allowance Progress" FontSize="14.5" FontWeight="SemiBold"/>
                     <TextBlock Text="{Binding Quota.TodaySummaryText}" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource AccentSoftTextBrush}" HorizontalAlignment="Right"/>
                   </Grid>
-                  <ProgressBar Minimum="0" Maximum="100" Value="{Binding Quota.UsagePercentage}" Margin="0,0,0,6">
+                  <ProgressBar Minimum="0" Maximum="100" Value="{Binding Quota.UsagePercentage, Mode=OneWay}" Margin="0,0,0,6">
                     <ProgressBar.Style>
                       <Style TargetType="ProgressBar" BasedOn="{StaticResource FluentProgressBarStyle}">
                         <Style.Triggers>

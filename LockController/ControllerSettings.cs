@@ -21,6 +21,8 @@ public sealed class ControllerProfile
     public string? ServerThumbprint { get; set; }
     public string? TrustedCaPath { get; set; }
 
+    public override string ToString() => Name;
+
     public string NormalizedTransport => NormalizeTransport(Transport);
 
     public string TransportDisplayLabel => NormalizedTransport switch
