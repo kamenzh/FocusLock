@@ -1,0 +1,43 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <SolidColorBrush x:Key="WindowBgBrush" Color="#0B1120"/>
+  <SolidColorBrush x:Key="HeaderBgBrush" Color="#0F172A"/>
+  <SolidColorBrush x:Key="CardBgBrush" Color="#151F32"/>
+  <SolidColorBrush x:Key="CardAltBgBrush" Color="#1B2740"/>
+  <SolidColorBrush x:Key="BorderSubtleBrush" Color="#263449"/>
+  <SolidColorBrush x:Key="BorderStrongBrush" Color="#334155"/>
+
+  <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F8FAFC"/>
+  <SolidColorBrush x:Key="TextSecondaryBrush" Color="#94A3B8"/>
+  <SolidColorBrush x:Key="TextMutedBrush" Color="#64748B"/>
+
+  <SolidColorBrush x:Key="AccentPrimaryBrush" Color="#6366F1"/>
+  <SolidColorBrush x:Key="AccentPrimaryHoverBrush" Color="#818CF8"/>
+  <SolidColorBrush x:Key="AccentPrimaryPressedBrush" Color="#4F46E5"/>
+  <SolidColorBrush x:Key="AccentSoftBgBrush" Color="#1E294B"/>
+  <SolidColorBrush x:Key="AccentSoftTextBrush" Color="#A5B4FC"/>
+
+  <SolidColorBrush x:Key="SuccessBrush" Color="#10B981"/>
+  <SolidColorBrush x:Key="SuccessBgBrush" Color="#0F2E28"/>
+  <SolidColorBrush x:Key="SuccessTextBrush" Color="#34D399"/>
+
+  <SolidColorBrush x:Key="DangerBrush" Color="#EF4444"/>
+  <SolidColorBrush x:Key="DangerHoverBrush" Color="#DC2626"/>
+  <SolidColorBrush x:Key="DangerBgBrush" Color="#33171D"/>
+  <SolidColorBrush x:Key="DangerTextBrush" Color="#FCA5A5"/>
+  <SolidColorBrush x:Key="CriticalBgBrush" Color="#450A0A"/>
+
+  <SolidColorBrush x:Key="WarningBrush" Color="#F59E0B"/>
+  <SolidColorBrush x:Key="WarningBgBrush" Color="#332611"/>
+  <SolidColorBrush x:Key="WarningTextBrush" Color="#FCD34D"/>
+
+  <SolidColorBrush x:Key="InfoBgBrush" Color="#172554"/>
+  <SolidColorBrush x:Key="InfoTextBrush" Color="#93C5FD"/>
+
+  <SolidColorBrush x:Key="InputBgBrush" Color="#0F172A"/>
+  <SolidColorBrush x:Key="ButtonSecondaryBgBrush" Color="#1E293B"/>
+  <SolidColorBrush x:Key="ButtonSecondaryHoverBrush" Color="#293548"/>
+  <SolidColorBrush x:Key="RowHoverBrush" Color="#1E293B"/>
+  <SolidColorBrush x:Key="ProgressTrackBrush" Color="#263449"/>
+  <SolidColorBrush x:Key="ScrollThumbBrush" Color="#334155"/>
+</ResourceDictionary>
