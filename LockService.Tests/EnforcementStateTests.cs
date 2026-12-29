@@ -70,6 +70,19 @@ public sealed class EnforcementStateTests : IDisposable
     }
 
     [Fact]
+    public async Task OversizedStateFileIsRejectedAsCorruptWithoutRewriting()
+    {
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, "state.json");
+        var oversized = "{\"schemaVersion\":1,\"locked\":false,\"lockUntilUtc\":null,\"pad\":\"" + new string('a', 70000) + "\"}";
+        await File.WriteAllTextAsync(path, oversized);
+        var loaded = await Store().LoadAsync(default);
+        Assert.True(loaded.IsCorrupt);
+        Assert.False(loaded.Locked);
+        Assert.Equal(oversized.Length, new FileInfo(path).Length);
+    }
+
+    [Fact]
     public async Task RecoveryMarkerSurvivesTimerOnlyState()
     {
         var state = LockState.Unlocked with { RecoveryRequired = true };

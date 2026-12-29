@@ -4,6 +4,8 @@ namespace LockService;
 
 public sealed class JsonLockStateStore(ServiceSettings settings, ILogger<JsonLockStateStore> logger) : ILockStateStore
 {
+    private const long MaxStateFileBytes = 65536;
+    private static readonly int[] MoveRetryDelaysMs = [25, 50, 100];
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly string path = Path.Combine(settings.StateDirectory, "state.json");
 
@@ -12,6 +14,8 @@ public sealed class JsonLockStateStore(ServiceSettings settings, ILogger<JsonLoc
         try
         {
             await using var stream = File.OpenRead(path);
+            if (stream.Length > MaxStateFileBytes)
+                throw new JsonException($"State file exceeds maximum allowed size of {MaxStateFileBytes} bytes.");
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object ||
@@ -60,8 +64,32 @@ public sealed class JsonLockStateStore(ServiceSettings settings, ILogger<JsonLoc
                 await stream.FlushAsync(cancellationToken);
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(temporaryPath, path, overwrite: true);
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    File.Move(temporaryPath, path, overwrite: true);
+                    break;
+                }
+                catch (Exception exception) when (attempt < MoveRetryDelaysMs.Length &&
+                    exception is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogWarning(exception, "Transient error replacing {Path} (attempt {Attempt}/{Max}); retrying",
+                        path, attempt + 1, MoveRetryDelaysMs.Length + 1);
+                    await Task.Delay(MoveRetryDelaysMs[attempt], cancellationToken);
+                }
+            }
         }
-        finally { if (File.Exists(temporaryPath)) File.Delete(temporaryPath); }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+            {
+                try { File.Delete(temporaryPath); }
+                catch (Exception cleanupError) when (cleanupError is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogWarning(cleanupError, "Unable to delete temporary state file {Path}", temporaryPath);
+                }
+            }
+        }
     }
 }

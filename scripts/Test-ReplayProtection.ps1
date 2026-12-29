@@ -4,6 +4,7 @@ param(
     [string]$SecretFile = (Join-Path $env:LOCALAPPDATA 'FocusLock\Secrets\controller.secret.dpapi'),
     [ValidateRange(1,65535)][int]$Port = 42831
 )
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
 $key = $null
@@ -31,11 +32,19 @@ try {
     $first = Invoke-WebRequest $uri -Headers $headers -UseBasicParsing
     if ($first.StatusCode -ne 200) { throw 'The first authenticated status request failed.' }
     Write-Host 'First authenticated GET /api/status: HTTP 200'
+    if ($first.Headers -and $first.Headers.ContainsKey('X-FocusLock-Response-Signature')) {
+        $responseSignature = [string]$first.Headers['X-FocusLock-Response-Signature']
+        if ([string]::IsNullOrWhiteSpace($responseSignature)) {
+            throw 'Response included an empty X-FocusLock-Response-Signature header.'
+        }
+        Write-Host 'Response signature header (X-FocusLock-Response-Signature) present.'
+    }
     try {
         Invoke-WebRequest $uri -Headers $headers -UseBasicParsing | Out-Null
         throw 'Replay was unexpectedly accepted.'
     } catch {
-        if (-not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 401) { throw }
+        $responseProp = $_.Exception.PSObject.Properties['Response']
+        if ($null -eq $responseProp -or $null -eq $responseProp.Value -or [int]$responseProp.Value.StatusCode -ne 401) { throw }
         Write-Host 'Identical replay: HTTP 401. Replay protection passed. No accounts were changed.'
     }
 } finally {

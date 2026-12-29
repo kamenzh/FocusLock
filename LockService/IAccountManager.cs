@@ -1,5 +1,6 @@
 namespace LockService;
 
+// IsAdministrator covers BUILTIN\Administrators and privileged local operator groups (Backup/Account/Server Operators).
 public sealed record AccountDetails(string Username, string Sid, bool IsLocal, bool Enabled,
     bool IsAdministrator, bool IsBuiltIn, bool IsServiceIdentity);
 

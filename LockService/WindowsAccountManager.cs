@@ -10,7 +10,23 @@ namespace LockService;
 public sealed class WindowsAccountManager(AccountEnforcementSettings settings) : IAccountManager
 {
     private const uint AccountDisable = 0x2;
+    private const uint LockoutFlag = 0x10; // UF_LOCKOUT cannot be written back via NetUserSetInfo level 1008.
     private const uint NormalAccount = 0x200;
+    private const int ErrorInvalidParameter = 87;
+    private const int ErrorWinstationNotFound = 7022;
+    private const int WtsActive = 0;
+    private const int WtsConnected = 1;
+    private const int WtsConnectQuery = 2;
+    private const int WtsShadow = 3;
+    private const int WtsDisconnected = 4;
+
+    private static readonly (string Sid, bool Required)[] PrivilegedGroupSids =
+    [
+        ("S-1-5-32-544", true),  // BUILTIN\Administrators
+        ("S-1-5-32-551", false), // BUILTIN\Backup Operators
+        ("S-1-5-32-548", false), // BUILTIN\Account Operators
+        ("S-1-5-32-549", false), // BUILTIN\Server Operators
+    ];
 
     public AccountDetails? GetTargetAccount()
     {
@@ -41,7 +57,8 @@ public sealed class WindowsAccountManager(AccountEnforcementSettings settings) :
         var raw = ReadUser() ?? throw new EnforcementException("Target disappeared before account update.");
         if (raw.Sid != expectedSid || (!enabled && (raw.Flags & AccountDisable) != 0))
             throw new EnforcementException("Target identity or enabled state changed before account update.");
-        var flags = new Native.UserFlags { Flags = enabled ? raw.Flags & ~AccountDisable : raw.Flags | AccountDisable };
+        var baseFlags = raw.Flags & ~LockoutFlag;
+        var flags = new Native.UserFlags { Flags = enabled ? baseFlags & ~AccountDisable : baseFlags | AccountDisable };
         Check(Native.NetUserSetInfo(null, settings.TargetUsername, 1008, ref flags, out _), "NetUserSetInfo");
     }
 
@@ -56,8 +73,10 @@ public sealed class WindowsAccountManager(AccountEnforcementSettings settings) :
             for (var index = 0; index < count; index++)
             {
                 var session = Marshal.PtrToStructure<Native.SessionInfo>(IntPtr.Add(buffer, index * size));
-                if (session.SessionId <= 0) continue;
-                var sid = SessionSid(session.SessionId);
+                if (session.SessionId <= 0 || !IsEligibleSessionState(session.State)) continue;
+                string? sid;
+                try { sid = SessionSid(session.SessionId); }
+                catch (Exception exception) when (exception is Win32Exception or IdentityNotMappedException) { continue; }
                 if (sid is not null) sessions.Add(new(session.SessionId, sid));
             }
             return sessions;
@@ -70,10 +89,23 @@ public sealed class WindowsAccountManager(AccountEnforcementSettings settings) :
         RequireRealEnforcement();
         var account = AccountSafety.Validate(settings, GetTargetAccount(), requireEnabled: false, expectedSid);
         if (account.Enabled) throw new EnforcementException("Refusing logoff: target is not disabled.");
+        if (sessionId <= 0) throw new EnforcementException("Refusing logoff: invalid session identifier.");
         // Session IDs can be reused. Resolve identity again immediately before logoff.
-        if (sessionId <= 0 || SessionSid(sessionId) != expectedSid)
+        string? currentSid;
+        try { currentSid = SessionSid(sessionId); }
+        catch (Win32Exception exception) when (exception.NativeErrorCode is ErrorWinstationNotFound or ErrorInvalidParameter)
+        {
+            return; // Session already ended naturally.
+        }
+        if (currentSid is null) return; // Session ended or no longer hosts a local user.
+        if (!string.Equals(currentSid, expectedSid, StringComparison.Ordinal))
             throw new EnforcementException("Refusing logoff: session no longer belongs to the configured target.");
-        if (!Native.WTSLogoffSession(IntPtr.Zero, sessionId, false)) throw LastError("WTSLogoffSession");
+        if (!Native.WTSLogoffSession(IntPtr.Zero, sessionId, false))
+        {
+            var error = LastError("WTSLogoffSession");
+            if (error.NativeErrorCode is ErrorWinstationNotFound or ErrorInvalidParameter) return;
+            throw error;
+        }
     }
 
     private void RequireRealEnforcement()
@@ -95,12 +127,22 @@ public sealed class WindowsAccountManager(AccountEnforcementSettings settings) :
         finally { if (buffer != IntPtr.Zero) Native.NetApiBufferFree(buffer); }
     }
 
+    private static bool IsEligibleSessionState(int state) =>
+        state is WtsActive or WtsConnected or WtsConnectQuery or WtsShadow or WtsDisconnected;
+
     private bool IsAdministrator()
     {
-        // Resolve the localized group name from the well-known SID, never English text.
-        var admin = (NTAccount)new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)
-            .Translate(typeof(NTAccount));
-        var adminName = admin.Value[(admin.Value.IndexOf('\\') + 1)..];
+        // Resolve localized privileged group names from well-known SIDs, never English text.
+        var privilegedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (sidText, required) in PrivilegedGroupSids)
+        {
+            try
+            {
+                var account = (NTAccount)new SecurityIdentifier(sidText).Translate(typeof(NTAccount));
+                privilegedNames.Add(account.Value[(account.Value.IndexOf('\\') + 1)..]);
+            }
+            catch (IdentityNotMappedException) when (!required) { }
+        }
         var code = Native.NetUserGetLocalGroups(null, settings.TargetUsername, 0, 1,
             out var buffer, uint.MaxValue, out var read, out var total);
         try
@@ -110,7 +152,7 @@ public sealed class WindowsAccountManager(AccountEnforcementSettings settings) :
             for (var index = 0; index < read; index++)
             {
                 var group = Marshal.PtrToStringUni(Marshal.ReadIntPtr(buffer, checked((int)index * IntPtr.Size)));
-                if (string.Equals(group, adminName, StringComparison.OrdinalIgnoreCase)) return true;
+                if (group is not null && privilegedNames.Contains(group)) return true;
             }
             return false;
         }

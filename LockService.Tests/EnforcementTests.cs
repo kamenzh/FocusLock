@@ -1,5 +1,6 @@
 ﻿using System.ComponentModel;
 using LockService;
+using LockService.Security;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Shared;
@@ -393,6 +394,142 @@ public sealed partial class EnforcementTests
         Assert.Contains("no account will be disabled", LockConfirmation.Create(status with { DryRun = true }, 15));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartupRedisableFailurePreservesActiveLockAndPersistsRecoveryAcrossRestart(bool noOp)
+    {
+        var f = new Fixture();
+        var original = await f.Manager.LockAsync(30);
+        f.Accounts.Target = f.Accounts.Target! with { Enabled = true };
+        f.Accounts.FailDisable = !noOp;
+        f.Accounts.NoOpDisable = noOp;
+
+        var restarted = f.NewManager();
+        await restarted.InitializeAsync();
+        Assert.True(f.Store.State.Locked);
+        Assert.Equal(original.LockUntilUtc, f.Store.State.LockUntilUtc);
+        Assert.True(f.Store.State.DisablePending);
+        Assert.True(f.Store.State.RecoveryRequired);
+        var status = await restarted.GetStatusAsync();
+        Assert.True(status.RecoveryRequired);
+        Assert.True(status.Locked);
+
+        f.Accounts.FailDisable = false;
+        f.Accounts.NoOpDisable = false;
+        var secondRestart = f.NewManager();
+        await secondRestart.InitializeAsync();
+        var persistedStatus = await secondRestart.GetStatusAsync();
+        Assert.True(persistedStatus.RecoveryRequired);
+        Assert.True(persistedStatus.Locked);
+        Assert.Equal(original.LockUntilUtc, f.Store.State.LockUntilUtc);
+        await Assert.ThrowsAsync<EnforcementException>(() => secondRestart.LockAsync(1));
+        await Assert.ThrowsAsync<EnforcementException>(() => secondRestart.UnlockAsync());
+    }
+
+    [Fact]
+    public async Task RuntimeRecoveryRequiredPersistsAcrossSubsequentRestart()
+    {
+        var f = new Fixture();
+        await f.Manager.LockAsync(1);
+        f.Accounts.FailEnable = true;
+        f.Clock.Now += TimeSpan.FromMinutes(1);
+        await f.Manager.ExpireAsync();
+        Assert.True(f.Store.State.RecoveryRequired);
+        Assert.True(f.Store.State.AccountDisabledByFocusLock);
+
+        f.Accounts.FailEnable = false;
+        f.Accounts.Mutations.Clear();
+        var restarted = f.NewManager();
+        await restarted.InitializeAsync();
+        var status = await restarted.GetStatusAsync();
+        Assert.True(status.RecoveryRequired);
+        Assert.True(status.Locked);
+        Assert.Empty(f.Accounts.Mutations);
+    }
+
+    [Fact]
+    public async Task GetStatusAfterDeadlineTriggersExpirationAndEnablesTarget()
+    {
+        var f = new Fixture();
+        await f.Manager.LockAsync(1);
+        f.Clock.Now += TimeSpan.FromMinutes(1);
+        var status = await f.Manager.GetStatusAsync();
+        Assert.False(status.Locked);
+        Assert.True(f.Accounts.Target!.Enabled);
+        Assert.Equal(LockState.Unlocked, f.Store.State);
+        Assert.Contains((SecurityEvent.AccountEnabled, (string?)null), f.Audit.Entries);
+        Assert.Contains((SecurityEvent.TimerExpired, (string?)null), f.Audit.Entries);
+    }
+
+    [Fact]
+    public async Task GetStatusReportsLockedWhenAccountObligationRemainsAfterFailedExpiration()
+    {
+        var f = new Fixture();
+        await f.Manager.LockAsync(1);
+        f.Accounts.FailEnable = true;
+        f.Clock.Now += TimeSpan.FromMinutes(1);
+        var status = await f.Manager.GetStatusAsync();
+        Assert.True(status.Locked);
+        Assert.True(status.RecoveryRequired);
+        Assert.True(f.Store.State.AccountDisabledByFocusLock);
+        Assert.True(f.Store.State.RecoveryRequired);
+    }
+
+    [Fact]
+    public async Task LockRightAfterDeadlineExpiresPreviousLockCleanly()
+    {
+        var f = new Fixture();
+        await f.Manager.LockAsync(1);
+        f.Clock.Now += TimeSpan.FromMinutes(1);
+        var next = await f.Manager.LockAsync(10);
+        Assert.True(next.Locked);
+        Assert.Equal(f.Clock.Now.AddMinutes(10), next.LockUntilUtc);
+        Assert.False(f.Accounts.Target!.Enabled);
+        Assert.True(f.Store.State.AccountDisabledByFocusLock);
+        Assert.Contains("enable:" + Fixture.TargetSid, f.Accounts.Mutations);
+        Assert.Equal(2, f.Accounts.Mutations.Count(m => m == "disable:" + Fixture.TargetSid));
+        Assert.Contains((SecurityEvent.TimerExpired, (string?)null), f.Audit.Entries);
+    }
+
+    [Fact]
+    public async Task LogoffFailureAuditsLockAcceptedAndAttemptsAllTargetSessions()
+    {
+        var f = new Fixture();
+        f.Accounts.Sessions =
+        [
+            new(0, Fixture.TargetSid),
+            new(3, Fixture.TargetSid),
+            new(5, Fixture.TargetSid),
+            new(9, Fixture.OtherSid)
+        ];
+        f.Accounts.FailLogoffSessionIds.Add(3);
+
+        await Assert.ThrowsAsync<EnforcementException>(() => f.Manager.LockAsync(1));
+        Assert.True(f.Store.State.AccountDisabledByFocusLock);
+        Assert.Contains((SecurityEvent.AccountDisabled, (string?)null), f.Audit.Entries);
+        Assert.Contains((SecurityEvent.LockAccepted, "Enforced"), f.Audit.Entries);
+        Assert.Equal(new[] { 3, 5 }, f.Accounts.LogoffAttempts);
+        Assert.Contains("logoff:5", f.Accounts.Mutations);
+        Assert.DoesNotContain("logoff:9", f.Accounts.Mutations);
+    }
+
+    [Fact]
+    public async Task TimerOnlyStatusHidesTargetUsernameWhileEnabledExposesIt()
+    {
+        var f = new Fixture();
+        f.Settings.Enabled = false;
+        var timerOnly = await f.Manager.GetStatusAsync();
+        Assert.False(timerOnly.EnforcementEnabled);
+        Assert.True(timerOnly.TargetAccountConfigured);
+        Assert.Null(timerOnly.TargetUsername);
+
+        f.Settings.Enabled = true;
+        var enabled = await f.Manager.GetStatusAsync();
+        Assert.True(enabled.EnforcementEnabled);
+        Assert.Equal("FocusLockTest", enabled.TargetUsername);
+    }
+
     private sealed class Fixture
     {
         public const string TargetSid = "S-1-5-21-1-2-3-1001";
@@ -401,10 +538,17 @@ public sealed partial class EnforcementTests
         public MemoryStore Store { get; } = new();
         public FakeAccounts Accounts { get; } = new();
         public CaptureLogger Log { get; } = new();
+        public CaptureAudit Audit { get; } = new();
         public AccountEnforcementSettings Settings { get; } = new() { Enabled = true, DryRun = false, TargetUsername = "FocusLockTest", RecoveryAdminUsername = "RecoveryAdmin" };
         public LockManager Manager { get; }
         public Fixture() => Manager = NewManager();
-        public LockManager NewManager() => new(Clock, Store, Settings, Accounts, Log);
+        public LockManager NewManager() => new(Clock, Store, Settings, Accounts, Log, Audit);
+    }
+
+    private sealed class CaptureAudit : ISecurityAudit
+    {
+        public List<(SecurityEvent Event, string? ReasonCode)> Entries { get; } = [];
+        public void Record(SecurityEvent kind, string? reasonCode = null) => Entries.Add((kind, reasonCode));
     }
 
     private sealed class TestClock : IClock
@@ -432,12 +576,15 @@ public sealed partial class EnforcementTests
     {
         public AccountDetails? Target = new("FocusLockTest", Fixture.TargetSid, true, true, false, false, false);
         public List<string> Mutations { get; } = [];
+        public List<int> LogoffAttempts { get; } = [];
+        public List<AccountSession>? Sessions;
+        public HashSet<int> FailLogoffSessionIds { get; } = [];
         public int Reads;
         public bool FailDisable, NoOpDisable, FailAfterDisable, FailEnable, NoOpEnable, FailLogoff;
         public Action? BeforeDisable, BeforeEnable, BeforeLogoff;
         public AccountDetails? GetTargetAccount() { Reads++; return Target; }
         public IReadOnlyList<AccountSession> GetInteractiveSessions() =>
-            [new(0, Fixture.TargetSid), new(3, Fixture.TargetSid), new(9, Fixture.OtherSid)];
+            Sessions ?? [new(0, Fixture.TargetSid), new(3, Fixture.TargetSid), new(9, Fixture.OtherSid)];
         public void DisableTarget(string expectedSid)
         {
             Assert.Equal(Target!.Sid, expectedSid);
@@ -458,10 +605,11 @@ public sealed partial class EnforcementTests
         public void LogOffTargetSession(int sessionId, string expectedSid)
         {
             Assert.Equal(Fixture.TargetSid, expectedSid);
-            Assert.Equal(3, sessionId);
+            Assert.Contains(GetInteractiveSessions(), s => s.SessionId == sessionId && s.AccountSid == Fixture.TargetSid && s.SessionId > 0);
             Assert.False(Target!.Enabled);
+            LogoffAttempts.Add(sessionId);
             BeforeLogoff?.Invoke();
-            if (FailLogoff) throw new Win32Exception(5);
+            if (FailLogoff || FailLogoffSessionIds.Contains(sessionId)) throw new Win32Exception(5);
             Mutations.Add("logoff:" + sessionId);
         }
     }
