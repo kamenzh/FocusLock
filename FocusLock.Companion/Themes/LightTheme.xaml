@@ -1,0 +1,51 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <SolidColorBrush x:Key="WindowBgBrush" Color="#F0F7FA"/>
+  <SolidColorBrush x:Key="HeaderBgBrush" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="CardBgBrush" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="CardAltBgBrush" Color="#F4F9FC"/>
+  <SolidColorBrush x:Key="BorderSubtleBrush" Color="#D8E7F0"/>
+  <SolidColorBrush x:Key="BorderStrongBrush" Color="#B8D2E2"/>
+
+  <SolidColorBrush x:Key="TextPrimaryBrush" Color="#0B1F2E"/>
+  <SolidColorBrush x:Key="TextSecondaryBrush" Color="#416078"/>
+  <SolidColorBrush x:Key="TextMutedBrush" Color="#648096"/>
+
+  <SolidColorBrush x:Key="AccentPrimaryBrush" Color="#0891B2"/>
+  <SolidColorBrush x:Key="AccentPrimaryHoverBrush" Color="#0E7490"/>
+  <SolidColorBrush x:Key="AccentPrimaryPressedBrush" Color="#155E75"/>
+  <SolidColorBrush x:Key="AccentSoftBgBrush" Color="#E0F7FA"/>
+  <SolidColorBrush x:Key="AccentSoftTextBrush" Color="#0E7490"/>
+
+  <SolidColorBrush x:Key="SecondaryAccentBrush" Color="#059669"/>
+  <SolidColorBrush x:Key="SecondaryAccentHoverBrush" Color="#047857"/>
+  <SolidColorBrush x:Key="SecondaryAccentPressedBrush" Color="#065F46"/>
+
+  <SolidColorBrush x:Key="SuccessBrush" Color="#059669"/>
+  <SolidColorBrush x:Key="SuccessBgBrush" Color="#ECFDF5"/>
+  <SolidColorBrush x:Key="SuccessTextBrush" Color="#047857"/>
+
+  <SolidColorBrush x:Key="WarningBrush" Color="#D97706"/>
+  <SolidColorBrush x:Key="WarningBgBrush" Color="#FFFBEB"/>
+  <SolidColorBrush x:Key="WarningTextBrush" Color="#B45309"/>
+
+  <SolidColorBrush x:Key="DangerBrush" Color="#E11D48"/>
+  <SolidColorBrush x:Key="DangerHoverBrush" Color="#BE123C"/>
+  <SolidColorBrush x:Key="DangerBgBrush" Color="#FFF1F2"/>
+  <SolidColorBrush x:Key="DangerTextBrush" Color="#BE123C"/>
+
+  <SolidColorBrush x:Key="GraceAlertBgBrush" Color="#FFF1F2"/>
+  <SolidColorBrush x:Key="GraceAlertBorderBrush" Color="#E11D48"/>
+  <SolidColorBrush x:Key="GraceAlertTextBrush" Color="#9F1239"/>
+
+  <SolidColorBrush x:Key="InfoBgBrush" Color="#ECFEFF"/>
+  <SolidColorBrush x:Key="InfoTextBrush" Color="#0E7490"/>
+
+  <SolidColorBrush x:Key="InputBgBrush" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="ButtonSecondaryBgBrush" Color="#EBF4F8"/>
+  <SolidColorBrush x:Key="ButtonSecondaryHoverBrush" Color="#D9EAF2"/>
+  <SolidColorBrush x:Key="RowHoverBrush" Color="#F0F7FA"/>
+  <SolidColorBrush x:Key="ProgressTrackBrush" Color="#DCEBF2"/>
+  <SolidColorBrush x:Key="ScrollThumbBrush" Color="#B2CDD9"/>
+  <SolidColorBrush x:Key="StatCardHighlightBrush" Color="#ECFEFF"/>
+</ResourceDictionary>
