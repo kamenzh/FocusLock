@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in FocusLock
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and observed behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start LockService with ...
+        2. Run LockController and ...
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Enforcement mode
+      options:
+        - Timer-only (Enabled=false)
+        - DryRun (Enabled=true, DryRun=true)
+        - Real enforcement (Enabled=true, DryRun=false)
+        - Windows Service
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs / audit snippet
+      description: Never paste secrets, DPAPI files, or raw HMAC headers.
+      render: text

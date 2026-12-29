@@ -4,6 +4,23 @@ using FocusLock.Security;
 using Microsoft.Extensions.Hosting.WindowsServices;
 
 var builder = WebApplication.CreateBuilder(args);
+// Insert optional local override after appsettings.{Env}.json but before env vars and CLI args.
+var jsonIndex = builder.Configuration.Sources
+    .Select((source, index) => (source, index))
+    .Where(x => x.source is Microsoft.Extensions.Configuration.Json.JsonConfigurationSource)
+    .Select(x => x.index)
+    .DefaultIfEmpty(-1)
+    .Max();
+if (jsonIndex >= 0)
+{
+    builder.Configuration.Sources.Insert(jsonIndex + 1,
+        new Microsoft.Extensions.Configuration.Json.JsonConfigurationSource
+        {
+            Path = "appsettings.Local.json",
+            Optional = true,
+            ReloadOnChange = false
+        });
+}
 var settings = builder.Configuration.GetSection("Service").Get<ServiceSettings>() ?? new();
 var enforcement = builder.Configuration.GetSection("AccountEnforcement").Get<AccountEnforcementSettings>() ?? new();
 var authentication = builder.Configuration.GetSection("Authentication").Get<AuthenticationSettings>() ?? new();

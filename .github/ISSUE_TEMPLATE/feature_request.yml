@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a new capability or UX improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or safety problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, UI, API, or policy changes you'd like to see.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety compatibility
+      options:
+        - label: Preserves administrator safety (never disables admins or system accounts)
+          required: true
+        - label: Preserves offline administrator recovery (`scripts/Recover-TargetAccount.ps1`)
+          required: true
