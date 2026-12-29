@@ -149,10 +149,10 @@ try {
         -Subject 'CN=FocusLock Private LAN Root CA' `
         -FriendlyName 'FocusLock Private LAN Root CA' `
         -CertStoreLocation $storePath `
+        -Provider 'Microsoft Software Key Storage Provider' `
         -KeyAlgorithm RSA `
         -KeyLength 2048 `
         -HashAlgorithm SHA256 `
-        -KeySpec Signature `
         -KeyExportPolicy Exportable `
         -KeyUsage CertSign, CRLSign `
         -TextExtension @('2.5.29.19={critical}{text}ca=true&pathlength=0') `
@@ -168,10 +168,10 @@ try {
         -FriendlyName 'FocusLock LAN HTTPS Server' `
         -Signer $caCert `
         -CertStoreLocation $storePath `
+        -Provider 'Microsoft Software Key Storage Provider' `
         -KeyAlgorithm RSA `
         -KeyLength 2048 `
         -HashAlgorithm SHA256 `
-        -KeySpec KeyExchange `
         -KeyExportPolicy Exportable `
         -KeyUsage DigitalSignature, KeyEncipherment `
         -TextExtension @(
@@ -191,10 +191,10 @@ try {
         -FriendlyName "FocusLock LAN Client ($ClientName)" `
         -Signer $caCert `
         -CertStoreLocation $storePath `
+        -Provider 'Microsoft Software Key Storage Provider' `
         -KeyAlgorithm RSA `
         -KeyLength 2048 `
         -HashAlgorithm SHA256 `
-        -KeySpec KeyExchange `
         -KeyExportPolicy Exportable `
         -KeyUsage DigitalSignature, KeyEncipherment `
         -TextExtension @(
