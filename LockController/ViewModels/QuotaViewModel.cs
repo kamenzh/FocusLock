@@ -31,6 +31,13 @@ public sealed class QuotaViewModel : ObservableObject
     private readonly Action<FocusLockApiException> onApiFailure;
     private readonly Func<Task> onQuotaMutated;
     private readonly Action<Action> dispatchToUi;
+    private readonly Func<int> requestVersionProvider;
+    private readonly object loadGate = new();
+
+    private CancellationTokenSource? activeLoadCts;
+    private int activeOperations;
+    private int generation;
+    private int loadSequence;
 
     private bool enabled;
     private string weekdayLimitText = "120";
@@ -55,17 +62,19 @@ public sealed class QuotaViewModel : ObservableObject
         Func<CancellationToken> cancellationTokenProvider,
         Action<FocusLockApiException> onApiFailure,
         Func<Task> onQuotaMutated,
-        Action<Action> dispatchToUi)
+        Action<Action> dispatchToUi,
+        Func<int>? requestVersionProvider = null)
     {
         this.clientProvider = clientProvider;
         this.cancellationTokenProvider = cancellationTokenProvider;
         this.onApiFailure = onApiFailure;
         this.onQuotaMutated = onQuotaMutated;
         this.dispatchToUi = dispatchToUi;
+        this.requestVersionProvider = requestVersionProvider ?? (() => 0);
 
-        RefreshCommand = new AsyncRelayCommand(_ => LoadAsync(cancellationTokenProvider()), _ => !IsBusy);
-        SaveQuotaCommand = new AsyncRelayCommand(_ => SaveAsync(cancellationTokenProvider()), _ => !IsBusy);
-        GrantBonusCommand = new AsyncRelayCommand(p => GrantBonusFromParamAsync(p, cancellationTokenProvider()), _ => !IsBusy);
+        RefreshCommand = new AsyncRelayCommand(_ => LoadAsync(cancellationTokenProvider()), _ => !IsBusy, HandleUnexpectedError);
+        SaveQuotaCommand = new AsyncRelayCommand(_ => SaveAsync(cancellationTokenProvider()), _ => !IsBusy, HandleUnexpectedError);
+        GrantBonusCommand = new AsyncRelayCommand(p => GrantBonusFromParamAsync(p, cancellationTokenProvider()), _ => !IsBusy, HandleUnexpectedError);
     }
 
     public ObservableCollection<UsageBarItem> UsageHistory { get; } = [];
@@ -173,14 +182,24 @@ public sealed class QuotaViewModel : ObservableObject
     public string? StatusMessage
     {
         get => statusMessage;
-        private set => SetProperty(ref statusMessage, value);
+        private set
+        {
+            if (SetProperty(ref statusMessage, value))
+                OnPropertyChanged(nameof(ErrorMessage));
+        }
     }
 
     public bool IsStatusError
     {
         get => isStatusError;
-        private set => SetProperty(ref isStatusError, value);
+        private set
+        {
+            if (SetProperty(ref isStatusError, value))
+                OnPropertyChanged(nameof(ErrorMessage));
+        }
     }
+
+    public string? ErrorMessage => IsStatusError ? StatusMessage : null;
 
     public AsyncRelayCommand RefreshCommand { get; }
     public AsyncRelayCommand SaveQuotaCommand { get; }
@@ -188,6 +207,10 @@ public sealed class QuotaViewModel : ObservableObject
 
     public void Reset()
     {
+        Interlocked.Increment(ref generation);
+        Interlocked.Increment(ref loadSequence);
+        CancelActiveLoad();
+
         dispatchToUi(() =>
         {
             HasLoaded = false;
@@ -239,26 +262,63 @@ public sealed class QuotaViewModel : ObservableObject
         var client = clientProvider();
         if (client is null) return;
 
-        IsBusy = true;
+        var gen = Volatile.Read(ref generation);
+        var reqVersion = requestVersionProvider();
+        var seq = Interlocked.Increment(ref loadSequence);
+        var profileToken = cancellationTokenProvider();
+
+        CancellationTokenSource loadCts;
+        CancellationTokenSource? previousLoadCts;
+        lock (loadGate)
+        {
+            previousLoadCts = activeLoadCts;
+            loadCts = ct.CanBeCanceled && ct != profileToken
+                ? CancellationTokenSource.CreateLinkedTokenSource(ct, profileToken)
+                : CancellationTokenSource.CreateLinkedTokenSource(profileToken);
+            activeLoadCts = loadCts;
+        }
+
+        if (previousLoadCts is not null)
+        {
+            try { previousLoadCts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        BeginOperation();
         try
         {
-            var status = await client.GetQuotaAsync(ct);
+            var status = await client.GetQuotaAsync(loadCts.Token);
+            if (!IsCurrentLoad(gen, reqVersion, seq, loadCts)) return;
             dispatchToUi(() =>
             {
+                if (!IsCurrentLoad(gen, reqVersion, seq, loadCts)) return;
                 ApplyStatus(status);
                 HasLoaded = true;
                 SetFeedback("Daily quota loaded from service.", isError: false);
             });
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (loadCts.IsCancellationRequested || !IsCurrentLoad(gen, reqVersion, seq, loadCts)) { }
+        catch (ObjectDisposedException) when (!IsCurrent(gen, reqVersion)) { }
         catch (FocusLockApiException ex)
         {
-            dispatchToUi(() => SetFeedback(ex.Message, isError: true));
-            onApiFailure(ex);
+            if (IsCurrentLoad(gen, reqVersion, seq, loadCts))
+            {
+                dispatchToUi(() =>
+                {
+                    if (!IsCurrentLoad(gen, reqVersion, seq, loadCts)) return;
+                    SetFeedback(ex.Message, isError: true);
+                    onApiFailure(ex);
+                });
+            }
         }
         finally
         {
-            dispatchToUi(() => IsBusy = false);
+            lock (loadGate)
+            {
+                if (ReferenceEquals(activeLoadCts, loadCts))
+                    activeLoadCts = null;
+            }
+            loadCts.Dispose();
+            EndOperation();
         }
     }
 
@@ -285,27 +345,46 @@ public sealed class QuotaViewModel : ObservableObject
         var tz = string.IsNullOrWhiteSpace(TimeZoneId) ? TimeZoneInfo.Local.Id : TimeZoneId.Trim();
         var config = new DailyQuotaConfig(Enabled, weekday, weekend, tz);
 
-        IsBusy = true;
+        var gen = Volatile.Read(ref generation);
+        var reqVersion = requestVersionProvider();
+        var profileToken = cancellationTokenProvider();
+        using var linkedCts = ct.CanBeCanceled && ct != profileToken
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct, profileToken)
+            : null;
+        var effectiveCt = linkedCts?.Token ?? profileToken;
+
+        BeginOperation();
         try
         {
-            var saved = await client.SaveQuotaAsync(config, ct);
+            var saved = await client.SaveQuotaAsync(config, effectiveCt);
+            if (!IsCurrent(gen, reqVersion)) return;
             dispatchToUi(() =>
             {
+                if (!IsCurrent(gen, reqVersion)) return;
                 ApplyStatus(saved);
                 HasLoaded = true;
                 SetFeedback("Daily quota settings saved.", isError: false);
             });
-            await onQuotaMutated();
+            if (IsCurrent(gen, reqVersion))
+                await onQuotaMutated();
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (effectiveCt.IsCancellationRequested || !IsCurrent(gen, reqVersion)) { }
+        catch (ObjectDisposedException) when (!IsCurrent(gen, reqVersion)) { }
         catch (FocusLockApiException ex)
         {
-            dispatchToUi(() => SetFeedback(ex.Message, isError: true));
-            onApiFailure(ex);
+            if (IsCurrent(gen, reqVersion))
+            {
+                dispatchToUi(() =>
+                {
+                    if (!IsCurrent(gen, reqVersion)) return;
+                    SetFeedback(ex.Message, isError: true);
+                    onApiFailure(ex);
+                });
+            }
         }
         finally
         {
-            dispatchToUi(() => IsBusy = false);
+            EndOperation();
         }
     }
 
@@ -340,28 +419,86 @@ public sealed class QuotaViewModel : ObservableObject
             return;
         }
 
-        IsBusy = true;
+        var gen = Volatile.Read(ref generation);
+        var reqVersion = requestVersionProvider();
+        var profileToken = cancellationTokenProvider();
+        using var linkedCts = ct.CanBeCanceled && ct != profileToken
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct, profileToken)
+            : null;
+        var effectiveCt = linkedCts?.Token ?? profileToken;
+
+        BeginOperation();
         try
         {
-            var updated = await client.GrantBonusAsync(minutes, ct);
+            var updated = await client.GrantBonusAsync(minutes, effectiveCt);
+            if (!IsCurrent(gen, reqVersion)) return;
             dispatchToUi(() =>
             {
+                if (!IsCurrent(gen, reqVersion)) return;
                 ApplyStatus(updated);
                 HasLoaded = true;
                 SetFeedback($"Granted +{minutes} min bonus time for today.", isError: false);
             });
-            await onQuotaMutated();
+            if (IsCurrent(gen, reqVersion))
+                await onQuotaMutated();
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (effectiveCt.IsCancellationRequested || !IsCurrent(gen, reqVersion)) { }
+        catch (ObjectDisposedException) when (!IsCurrent(gen, reqVersion)) { }
         catch (FocusLockApiException ex)
         {
-            dispatchToUi(() => SetFeedback(ex.Message, isError: true));
-            onApiFailure(ex);
+            if (IsCurrent(gen, reqVersion))
+            {
+                dispatchToUi(() =>
+                {
+                    if (!IsCurrent(gen, reqVersion)) return;
+                    SetFeedback(ex.Message, isError: true);
+                    onApiFailure(ex);
+                });
+            }
         }
         finally
         {
-            dispatchToUi(() => IsBusy = false);
+            EndOperation();
         }
+    }
+
+    private void BeginOperation()
+    {
+        Interlocked.Increment(ref activeOperations);
+        dispatchToUi(() => IsBusy = Volatile.Read(ref activeOperations) > 0);
+    }
+
+    private void EndOperation()
+    {
+        Interlocked.Decrement(ref activeOperations);
+        dispatchToUi(() => IsBusy = Volatile.Read(ref activeOperations) > 0);
+    }
+
+    private void CancelActiveLoad()
+    {
+        CancellationTokenSource? cts;
+        lock (loadGate)
+        {
+            cts = activeLoadCts;
+            activeLoadCts = null;
+        }
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private bool IsCurrent(int gen, int reqVersion) =>
+        gen == Volatile.Read(ref generation) && reqVersion == requestVersionProvider();
+
+    private bool IsCurrentLoad(int gen, int reqVersion, int seq, CancellationTokenSource loadCts) =>
+        !loadCts.IsCancellationRequested &&
+        seq == Volatile.Read(ref loadSequence) &&
+        IsCurrent(gen, reqVersion);
+
+    private void HandleUnexpectedError(Exception ex)
+    {
+        dispatchToUi(() => SetFeedback($"Unexpected error: {ex.Message}", isError: true));
     }
 
     private void ApplyStatus(DailyQuotaStatus status)

@@ -117,11 +117,19 @@ internal sealed class FakeFocusLockClient : IFocusLockClient
 
 internal sealed class FakeFocusLockClientSession(ControllerProfile profile, IFocusLockClient client) : IFocusLockClientSession
 {
+    private readonly TaskCompletionSource disposedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int disposed;
+
     public ControllerProfile Profile { get; } = profile;
     public IFocusLockClient Client { get; } = client;
-    public bool Disposed { get; private set; }
+    public bool Disposed => Volatile.Read(ref disposed) != 0;
+    public Task DisposedTask => disposedTcs.Task;
 
-    public void Dispose() => Disposed = true;
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref disposed, 1);
+        disposedTcs.TrySetResult();
+    }
 }
 
 internal sealed class FakeFocusLockClientFactory(Func<ControllerProfile, IFocusLockClient> clientResolver) : IFocusLockClientFactory

@@ -234,4 +234,28 @@ public sealed class ControllerSettingsTests : IDisposable
         };
         Assert.Throws<InvalidOperationException>(() => unknownActive.GetActiveProfile());
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-5)]
+    [InlineData(61)]
+    [InlineData(120)]
+    public void Validate_RejectsOutOfRangePollIntervalSeconds(int pollInterval)
+    {
+        var settings = new ControllerSettings { PollIntervalSeconds = pollInterval };
+
+        var ex = Assert.Throws<InvalidOperationException>(() => settings.Validate());
+        Assert.Contains("PollIntervalSeconds", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(30)]
+    [InlineData(60)]
+    public void Validate_AcceptsValidPollIntervalSecondsRange(int pollInterval)
+    {
+        var settings = new ControllerSettings { PollIntervalSeconds = pollInterval };
+        settings.Validate();
+    }
 }

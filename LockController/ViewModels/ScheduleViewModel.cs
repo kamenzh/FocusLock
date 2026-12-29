@@ -26,6 +26,13 @@ public sealed class ScheduleViewModel : ObservableObject
     private readonly Func<CancellationToken> cancellationTokenProvider;
     private readonly Action<FocusLockApiException> onApiFailure;
     private readonly Action<Action> dispatchToUi;
+    private readonly Func<int> requestVersionProvider;
+    private readonly object loadGate = new();
+
+    private CancellationTokenSource? activeLoadCts;
+    private int activeOperations;
+    private int generation;
+    private int loadSequence;
 
     private bool enabled;
     private string timeZoneId = TimeZoneInfo.Local.Id;
@@ -42,19 +49,21 @@ public sealed class ScheduleViewModel : ObservableObject
         Func<IFocusLockClient?> clientProvider,
         Func<CancellationToken> cancellationTokenProvider,
         Action<FocusLockApiException> onApiFailure,
-        Action<Action> dispatchToUi)
+        Action<Action> dispatchToUi,
+        Func<int>? requestVersionProvider = null)
     {
         this.clientProvider = clientProvider;
         this.cancellationTokenProvider = cancellationTokenProvider;
         this.onApiFailure = onApiFailure;
         this.dispatchToUi = dispatchToUi;
+        this.requestVersionProvider = requestVersionProvider ?? (() => 0);
 
         AddWindowCommand = new RelayCommand(_ => AddWindow());
         RemoveWindowCommand = new RelayCommand(p => RemoveWindow(p as ScheduleWindowItem));
         ApplyWeeknightsPresetCommand = new RelayCommand(_ => ApplyWeeknightsPreset());
         ClearWindowsCommand = new RelayCommand(_ => ClearWindows(), _ => Windows.Count > 0);
-        RefreshCommand = new AsyncRelayCommand(_ => LoadAsync(cancellationTokenProvider()), _ => !IsBusy);
-        SaveCommand = new AsyncRelayCommand(_ => SaveAsync(cancellationTokenProvider()), _ => !IsBusy);
+        RefreshCommand = new AsyncRelayCommand(_ => LoadAsync(cancellationTokenProvider()), _ => !IsBusy, HandleUnexpectedError);
+        SaveCommand = new AsyncRelayCommand(_ => SaveAsync(cancellationTokenProvider()), _ => !IsBusy, HandleUnexpectedError);
     }
 
     public IReadOnlyList<DayOfWeek> DaysOfWeek { get; } =
@@ -131,14 +140,24 @@ public sealed class ScheduleViewModel : ObservableObject
     public string? StatusMessage
     {
         get => statusMessage;
-        private set => SetProperty(ref statusMessage, value);
+        private set
+        {
+            if (SetProperty(ref statusMessage, value))
+                OnPropertyChanged(nameof(ErrorMessage));
+        }
     }
 
     public bool IsStatusError
     {
         get => isStatusError;
-        private set => SetProperty(ref isStatusError, value);
+        private set
+        {
+            if (SetProperty(ref isStatusError, value))
+                OnPropertyChanged(nameof(ErrorMessage));
+        }
     }
+
+    public string? ErrorMessage => IsStatusError ? StatusMessage : null;
 
     public bool HasWindows => Windows.Count > 0;
 
@@ -151,6 +170,10 @@ public sealed class ScheduleViewModel : ObservableObject
 
     public void Reset()
     {
+        Interlocked.Increment(ref generation);
+        Interlocked.Increment(ref loadSequence);
+        CancelActiveLoad();
+
         dispatchToUi(() =>
         {
             HasLoaded = false;
@@ -241,27 +264,64 @@ public sealed class ScheduleViewModel : ObservableObject
         var client = clientProvider();
         if (client is null) return;
 
-        IsBusy = true;
+        var gen = Volatile.Read(ref generation);
+        var reqVersion = requestVersionProvider();
+        var seq = Interlocked.Increment(ref loadSequence);
+        var profileToken = cancellationTokenProvider();
+
+        CancellationTokenSource loadCts;
+        CancellationTokenSource? previousLoadCts;
+        lock (loadGate)
+        {
+            previousLoadCts = activeLoadCts;
+            loadCts = ct.CanBeCanceled && ct != profileToken
+                ? CancellationTokenSource.CreateLinkedTokenSource(ct, profileToken)
+                : CancellationTokenSource.CreateLinkedTokenSource(profileToken);
+            activeLoadCts = loadCts;
+        }
+
+        if (previousLoadCts is not null)
+        {
+            try { previousLoadCts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        BeginOperation();
         try
         {
-            var config = await client.GetScheduleAsync(ct);
+            var config = await client.GetScheduleAsync(loadCts.Token);
+            if (!IsCurrentLoad(gen, reqVersion, seq, loadCts)) return;
             dispatchToUi(() =>
             {
+                if (!IsCurrentLoad(gen, reqVersion, seq, loadCts)) return;
                 ApplyConfig(config);
                 HasLoaded = true;
                 HasUnsavedChanges = false;
                 SetFeedback("Schedule loaded from service.", isError: false);
             });
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (loadCts.IsCancellationRequested || !IsCurrentLoad(gen, reqVersion, seq, loadCts)) { }
+        catch (ObjectDisposedException) when (!IsCurrent(gen, reqVersion)) { }
         catch (FocusLockApiException ex)
         {
-            dispatchToUi(() => SetFeedback(ex.Message, isError: true));
-            onApiFailure(ex);
+            if (IsCurrentLoad(gen, reqVersion, seq, loadCts))
+            {
+                dispatchToUi(() =>
+                {
+                    if (!IsCurrentLoad(gen, reqVersion, seq, loadCts)) return;
+                    SetFeedback(ex.Message, isError: true);
+                    onApiFailure(ex);
+                });
+            }
         }
         finally
         {
-            dispatchToUi(() => IsBusy = false);
+            lock (loadGate)
+            {
+                if (ReferenceEquals(activeLoadCts, loadCts))
+                    activeLoadCts = null;
+            }
+            loadCts.Dispose();
+            EndOperation();
         }
     }
 
@@ -295,28 +355,85 @@ public sealed class ScheduleViewModel : ObservableObject
             tz,
             Windows.Select(w => w.ToDto()).ToList());
 
-        IsBusy = true;
+        var gen = Volatile.Read(ref generation);
+        var reqVersion = requestVersionProvider();
+        var profileToken = cancellationTokenProvider();
+        using var linkedCts = ct.CanBeCanceled && ct != profileToken
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct, profileToken)
+            : null;
+        var effectiveCt = linkedCts?.Token ?? profileToken;
+
+        BeginOperation();
         try
         {
-            var saved = await client.SaveScheduleAsync(payload, ct);
+            var saved = await client.SaveScheduleAsync(payload, effectiveCt);
+            if (!IsCurrent(gen, reqVersion)) return;
             dispatchToUi(() =>
             {
+                if (!IsCurrent(gen, reqVersion)) return;
                 ApplyConfig(saved);
                 HasLoaded = true;
                 HasUnsavedChanges = false;
                 SetFeedback("Weekly schedule saved successfully.", isError: false);
             });
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (effectiveCt.IsCancellationRequested || !IsCurrent(gen, reqVersion)) { }
+        catch (ObjectDisposedException) when (!IsCurrent(gen, reqVersion)) { }
         catch (FocusLockApiException ex)
         {
-            dispatchToUi(() => SetFeedback(ex.Message, isError: true));
-            onApiFailure(ex);
+            if (IsCurrent(gen, reqVersion))
+            {
+                dispatchToUi(() =>
+                {
+                    if (!IsCurrent(gen, reqVersion)) return;
+                    SetFeedback(ex.Message, isError: true);
+                    onApiFailure(ex);
+                });
+            }
         }
         finally
         {
-            dispatchToUi(() => IsBusy = false);
+            EndOperation();
         }
+    }
+
+    private void BeginOperation()
+    {
+        Interlocked.Increment(ref activeOperations);
+        dispatchToUi(() => IsBusy = Volatile.Read(ref activeOperations) > 0);
+    }
+
+    private void EndOperation()
+    {
+        Interlocked.Decrement(ref activeOperations);
+        dispatchToUi(() => IsBusy = Volatile.Read(ref activeOperations) > 0);
+    }
+
+    private void CancelActiveLoad()
+    {
+        CancellationTokenSource? cts;
+        lock (loadGate)
+        {
+            cts = activeLoadCts;
+            activeLoadCts = null;
+        }
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private bool IsCurrent(int gen, int reqVersion) =>
+        gen == Volatile.Read(ref generation) && reqVersion == requestVersionProvider();
+
+    private bool IsCurrentLoad(int gen, int reqVersion, int seq, CancellationTokenSource loadCts) =>
+        !loadCts.IsCancellationRequested &&
+        seq == Volatile.Read(ref loadSequence) &&
+        IsCurrent(gen, reqVersion);
+
+    private void HandleUnexpectedError(Exception ex)
+    {
+        dispatchToUi(() => SetFeedback($"Unexpected error: {ex.Message}", isError: true));
     }
 
     private void ApplyConfig(SchedulePolicyConfig config)

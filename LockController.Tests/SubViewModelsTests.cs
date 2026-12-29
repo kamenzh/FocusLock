@@ -162,4 +162,87 @@ public sealed class SubViewModelsTests
         Assert.Equal("Broken", vm.Audit.ChainBannerState);
         Assert.Contains("entry #2", vm.Audit.ChainBannerTitle);
     }
+
+    [Fact]
+    public async Task AuditViewModel_ClassifiesUnlockAcceptedAsSuccessNotWarning()
+    {
+        var (vm, client) = CreateMain();
+        var t0 = new DateTimeOffset(2026, 12, 29, 10, 0, 0, TimeSpan.Zero);
+        client.OnGetAudit = _ => Task.FromResult(new AuditLogResponse(
+            ChainValid: true,
+            VerifiedEntries: 4,
+            BrokenAtIndex: null,
+            Entries:
+            [
+                new AuditEntryDto(t0, "UnlockAccepted", "ManualUnlock", 1, "0000", "aaaa111122223333"),
+                new AuditEntryDto(t0.AddMinutes(1), "LockAccepted", "ManualLock", 2, "aaaa111122223333", "bbbb111122223333"),
+                new AuditEntryDto(t0.AddMinutes(2), "AccountEnabled", "Unlocked", 3, "bbbb111122223333", "cccc111122223333"),
+                new AuditEntryDto(t0.AddMinutes(3), "UnlockRejected", "BadSignature", 4, "cccc111122223333", "dddd111122223333")
+            ]));
+
+        await vm.Audit.LoadAsync();
+
+        var byEvent = vm.Audit.FilteredEntries.ToDictionary(e => e.Event, e => e.BadgeKind);
+        Assert.Equal("Success", byEvent["UnlockAccepted"]);
+        Assert.Equal("Warning", byEvent["LockAccepted"]);
+        Assert.Equal("Success", byEvent["AccountEnabled"]);
+        Assert.Equal("Danger", byEvent["UnlockRejected"]);
+    }
+
+    [Fact]
+    public async Task SubViewModelCommands_SurfaceUnexpectedExceptionsIntoErrorMessage()
+    {
+        var (vm, client) = CreateMain();
+
+        client.OnGetSchedule = _ => throw new InvalidOperationException("Schedule boom");
+        await vm.Schedule.RefreshCommand.ExecuteAsync();
+        Assert.True(vm.Schedule.IsStatusError);
+        Assert.Contains("Schedule boom", vm.Schedule.ErrorMessage);
+
+        client.OnGetQuota = _ => throw new InvalidOperationException("Quota boom");
+        await vm.Quota.RefreshCommand.ExecuteAsync();
+        Assert.True(vm.Quota.IsStatusError);
+        Assert.Contains("Quota boom", vm.Quota.ErrorMessage);
+
+        client.OnGetAudit = _ => throw new InvalidOperationException("Audit boom");
+        await vm.Audit.RefreshCommand.ExecuteAsync();
+        Assert.True(vm.Audit.IsStatusError);
+        Assert.Contains("Audit boom", vm.Audit.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task SubViewModelLoadAsync_OverlappingLoadsPreserveIsBusyAndDropStaleResponse()
+    {
+        var (vm, client) = CreateMain();
+        var load1Tcs = new TaskCompletionSource<SchedulePolicyConfig>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var load2Tcs = new TaskCompletionSource<SchedulePolicyConfig>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callCount = 0;
+
+        client.OnGetSchedule = _ =>
+        {
+            var idx = Interlocked.Increment(ref callCount);
+            return idx == 1 ? load1Tcs.Task : load2Tcs.Task;
+        };
+
+        var task1 = vm.Schedule.LoadAsync();
+        Assert.True(vm.Schedule.IsBusy);
+
+        var task2 = vm.Schedule.LoadAsync();
+        Assert.True(vm.Schedule.IsBusy);
+
+        // Complete older load1 first -> IsBusy MUST stay true while load2 is still running
+        load1Tcs.SetResult(new SchedulePolicyConfig(false, "UTC", []));
+        await task1;
+        Assert.True(vm.Schedule.IsBusy);
+        Assert.False(vm.Schedule.HasLoaded);
+
+        // Complete newer load2 -> applies load2 config and clears IsBusy
+        load2Tcs.SetResult(new SchedulePolicyConfig(true, "UTC", [new ScheduleWindow(DayOfWeek.Tuesday, "22:00", "06:00")]));
+        await task2;
+        Assert.False(vm.Schedule.IsBusy);
+        Assert.True(vm.Schedule.HasLoaded);
+        Assert.True(vm.Schedule.Enabled);
+        Assert.Single(vm.Schedule.Windows);
+        Assert.Equal(DayOfWeek.Tuesday, vm.Schedule.Windows[0].Day);
+    }
 }
