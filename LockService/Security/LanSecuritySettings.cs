@@ -13,6 +13,8 @@ public sealed class LanSecuritySettings
     public string[] AllowedClientThumbprints { get; set; } = [];
     public bool RequireClientCertificate { get; set; } = true;
     public bool WebAppEnabled { get; set; } = true;
+    public bool FamilyPortalEnabled { get; set; } = false;
+    public int FamilyHttpsPort { get; set; } = 42833;
 
     public void Validate()
     {
@@ -29,6 +31,19 @@ public sealed class LanSecuritySettings
         if (HttpsPort is < 1 or > 65535)
         {
             throw new InvalidOperationException("Lan:HttpsPort must be between 1 and 65535.");
+        }
+
+        if (FamilyPortalEnabled)
+        {
+            if (FamilyHttpsPort is < 1 or > 65535)
+            {
+                throw new InvalidOperationException("Lan:FamilyHttpsPort must be between 1 and 65535.");
+            }
+
+            if (FamilyHttpsPort == HttpsPort)
+            {
+                throw new InvalidOperationException("Lan:FamilyHttpsPort must be different from Lan:HttpsPort.");
+            }
         }
 
         if (string.IsNullOrWhiteSpace(ServerCertificatePath))

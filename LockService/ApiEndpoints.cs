@@ -18,66 +18,109 @@ public static class ApiEndpoints
 
         protectedApi.MapGet("/status", async (LockManager manager, CancellationToken ct) =>
             Results.Ok(await manager.GetStatusAsync(ct)))
-            .WithMetadata(new EmptyBodyEndpoint());
+            .WithMetadata(new EmptyBodyEndpoint())
+            .WithMetadata(new RequiredRolesMetadata(FamilyRoles.Admin, FamilyRoles.Parent, FamilyRoles.Locker));
 
-        protectedApi.MapPost("/lock", async (HttpRequest httpRequest, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
+        protectedApi.MapPost("/lock", async (HttpContext httpContext, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
         {
-            var (request, error) = await ReadJsonBodyAsync<LockRequest>(httpRequest, "Invalid JSON lock request.", "Lock request body is required.", ct);
+            var (request, error) = await ReadJsonBodyAsync<LockRequest>(httpContext.Request, "Invalid JSON lock request.", "Lock request body is required.", ct);
             if (error is not null) return error;
             return await ExecuteLockAsync(
-                () => manager.LockAsync(request!.DurationMinutes, request.Immediate, ct),
+                async () =>
+                {
+                    var status = await manager.LockAsync(request!.DurationMinutes, request.Immediate, ct);
+                    LogFamilyMemberAction(httpContext, logger, "POST /api/lock");
+                    return status;
+                },
                 "Duration must be between 1 and 720 minutes.",
                 logger);
-        });
+        }).WithMetadata(new RequiredRolesMetadata(FamilyRoles.Admin, FamilyRoles.Parent, FamilyRoles.Locker));
 
-        protectedApi.MapPost("/lock/extend", async (HttpRequest httpRequest, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
+        protectedApi.MapPost("/lock/extend", async (HttpContext httpContext, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
         {
-            var (request, error) = await ReadJsonBodyAsync<ExtendLockRequest>(httpRequest, "Invalid JSON extend lock request.", "Extend lock request body is required.", ct);
+            var (request, error) = await ReadJsonBodyAsync<ExtendLockRequest>(httpContext.Request, "Invalid JSON extend lock request.", "Extend lock request body is required.", ct);
             if (error is not null) return error;
             return await ExecuteLockAsync(
-                () => manager.ExtendLockAsync(request!.AdditionalMinutes, ct),
+                async () =>
+                {
+                    var status = await manager.ExtendLockAsync(request!.AdditionalMinutes, ct);
+                    LogFamilyMemberAction(httpContext, logger, "POST /api/lock/extend");
+                    return status;
+                },
                 "Additional duration must be between 1 and 720 minutes.",
                 logger);
-        });
+        }).WithMetadata(new RequiredRolesMetadata(FamilyRoles.Admin, FamilyRoles.Parent, FamilyRoles.Locker));
 
-        protectedApi.MapPost("/unlock", (LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
-            ExecuteLockAsync(() => manager.UnlockAsync(ct), "Invalid unlock request.", logger))
-            .WithMetadata(new EmptyBodyEndpoint());
+        protectedApi.MapPost("/unlock", (HttpContext httpContext, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
+            ExecuteLockAsync(
+                async () =>
+                {
+                    var status = await manager.UnlockAsync(ct);
+                    LogFamilyMemberAction(httpContext, logger, "POST /api/unlock");
+                    return status;
+                },
+                "Invalid unlock request.",
+                logger))
+            .WithMetadata(new EmptyBodyEndpoint())
+            .WithMetadata(new RequiredRolesMetadata(FamilyRoles.Admin, FamilyRoles.Parent));
 
         protectedApi.MapGet("/policies/schedule", (LockManager manager) =>
             Results.Ok(manager.GetSchedule()))
-            .WithMetadata(new EmptyBodyEndpoint());
+            .WithMetadata(new EmptyBodyEndpoint())
+            .WithMetadata(new RequiredRolesMetadata(FamilyRoles.Admin, FamilyRoles.Parent, FamilyRoles.Locker));
 
         protectedApi.MapPut("/policies/schedule", async (HttpRequest httpRequest, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
         {
             var (config, error) = await ReadJsonBodyAsync<SchedulePolicyConfig>(httpRequest, "Invalid JSON schedule policy.", "Schedule policy body is required.", ct);
             if (error is not null) return error;
             return await ExecutePolicyAsync(() => manager.UpdateScheduleAsync(config!, ct), logger);
-        });
+        }).WithMetadata(new RequiredRolesMetadata(FamilyRoles.Admin));
 
         protectedApi.MapGet("/policies/quota", (LockManager manager) =>
             Results.Ok(manager.GetQuotaStatus()))
-            .WithMetadata(new EmptyBodyEndpoint());
+            .WithMetadata(new EmptyBodyEndpoint())
+            .WithMetadata(new RequiredRolesMetadata(FamilyRoles.Admin, FamilyRoles.Parent, FamilyRoles.Locker));
 
         protectedApi.MapPut("/policies/quota", async (HttpRequest httpRequest, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
         {
             var (config, error) = await ReadJsonBodyAsync<DailyQuotaConfig>(httpRequest, "Invalid JSON daily quota policy.", "Daily quota policy body is required.", ct);
             if (error is not null) return error;
             return await ExecutePolicyAsync(() => manager.UpdateQuotaAsync(config!, ct), logger);
-        });
+        }).WithMetadata(new RequiredRolesMetadata(FamilyRoles.Admin));
 
-        protectedApi.MapPost("/policies/bonus", async (HttpRequest httpRequest, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
+        protectedApi.MapPost("/policies/bonus", async (HttpContext httpContext, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
         {
-            var (request, error) = await ReadJsonBodyAsync<BonusTimeRequest>(httpRequest, "Invalid JSON bonus time request.", "Bonus time request body is required.", ct);
+            var (request, error) = await ReadJsonBodyAsync<BonusTimeRequest>(httpContext.Request, "Invalid JSON bonus time request.", "Bonus time request body is required.", ct);
             if (error is not null) return error;
-            return await ExecutePolicyAsync(() => manager.GrantBonusAsync(request!.Minutes, ct), logger);
-        });
+            return await ExecutePolicyAsync(
+                async () =>
+                {
+                    var quotaStatus = await manager.GrantBonusAsync(request!.Minutes, ct);
+                    LogFamilyMemberAction(httpContext, logger, "POST /api/policies/bonus");
+                    return quotaStatus;
+                },
+                logger);
+        }).WithMetadata(new RequiredRolesMetadata(FamilyRoles.Admin, FamilyRoles.Parent));
 
         protectedApi.MapGet("/audit", (HttpContext httpContext) =>
         {
             var audit = httpContext.RequestServices.GetService<ISecurityAudit>() ?? new NullSecurityAudit();
             return Results.Ok(audit.ReadAndVerify(100));
-        }).WithMetadata(new EmptyBodyEndpoint());
+        })
+        .WithMetadata(new EmptyBodyEndpoint())
+        .WithMetadata(new RequiredRolesMetadata(FamilyRoles.Admin, FamilyRoles.Parent));
+    }
+
+    private static void LogFamilyMemberAction(HttpContext httpContext, ILogger logger, string action)
+    {
+        if (httpContext.GetFocusLockPrincipal() is { IsMasterAdmin: false } principal)
+        {
+            logger.LogInformation(
+                "Family member {Member} ({Role}) executed {Action}",
+                $"Member:{principal.DisplayName}",
+                principal.Role,
+                action);
+        }
     }
 
     private static async Task<(T? Value, IResult? Error)> ReadJsonBodyAsync<T>(
