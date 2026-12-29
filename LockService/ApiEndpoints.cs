@@ -1,3 +1,4 @@
+using System.Text.Json;
 using LockService.Security;
 using Shared;
 
@@ -5,14 +6,37 @@ namespace LockService;
 
 public static class ApiEndpoints
 {
+    public const string ProtectedApiRateLimitPolicy = "ProtectedApi";
+    private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
+
     public static void MapFocusLockApi(this WebApplication app)
     {
         app.MapGet("/api/health", () => Results.Ok(new { status = "ok" }));
-        var protectedApi = app.MapGroup("/api").WithMetadata(new ProtectedEndpoint());
+        var protectedApi = app.MapGroup("/api")
+            .WithMetadata(new ProtectedEndpoint())
+            .RequireRateLimiting(ProtectedApiRateLimitPolicy);
         protectedApi.MapGet("/status", async (LockManager manager, CancellationToken ct) => Results.Ok(await manager.GetStatusAsync(ct)))
             .WithMetadata(new EmptyBodyEndpoint());
-        protectedApi.MapPost("/lock", (LockRequest request, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
-            ExecuteAsync(() => manager.LockAsync(request.DurationMinutes, ct), logger));
+        protectedApi.MapPost("/lock", async (HttpRequest httpRequest, LockManager manager, ILogger<LockManager> logger, CancellationToken ct) =>
+        {
+            if (!httpRequest.HasJsonContentType())
+                return Results.BadRequest(new ApiResult(false, "Content-Type must be application/json."));
+
+            LockRequest? request;
+            try
+            {
+                request = await JsonSerializer.DeserializeAsync<LockRequest>(httpRequest.Body, WebJson, ct);
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new ApiResult(false, "Invalid JSON lock request."));
+            }
+
+            if (request is null)
+                return Results.BadRequest(new ApiResult(false, "Lock request body is required."));
+
+            return await ExecuteAsync(() => manager.LockAsync(request.DurationMinutes, ct), logger);
+        });
         protectedApi.MapPost("/unlock", (LockManager manager, ILogger<LockManager> logger, CancellationToken ct) => ExecuteAsync(() => manager.UnlockAsync(ct), logger))
             .WithMetadata(new EmptyBodyEndpoint());
     }

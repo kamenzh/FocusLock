@@ -1,15 +1,21 @@
 ﻿using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Threading.RateLimiting;
 using FocusLock.Client;
 using FocusLock.Security;
 using LockService;
 using LockService.Security;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Shared;
 using Xunit;
 
@@ -149,6 +155,181 @@ public sealed class AuthenticatedApiTests
         Assert.Equal(1, f.Accounts.EnableCalls);
     }
 
+    [Fact]
+    public async Task AuthenticatedResponseContainsValidHmacSignatureHeader()
+    {
+        await using var f = await ApiFixture.StartAsync();
+        var nonce = RequestSigning.NewNonce();
+        using var request = f.Signed("GET", "/api/status", [], nonce);
+        using var response = await f.Http.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(response.Headers.TryGetValues(RequestSigning.ResponseSignatureHeader, out var values));
+        var signatureHeader = Assert.Single(values);
+        var bodyBytes = await response.Content.ReadAsByteArrayAsync();
+        var expected = Convert.ToBase64String(RequestSigning.SignResponse(f.Secrets.Key, 200, nonce, bodyBytes));
+        Assert.Equal(expected, signatureHeader);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("tampered")]
+    [InlineData("wrongStatus")]
+    [InlineData("wrongNonce")]
+    [InlineData("malformed")]
+    public async Task ClientRejectsRogueServerMissingOrTamperedResponseSignature(string mode)
+    {
+        var secrets = new TestSecretStore();
+        using var http = new HttpClient(new SpoofedServerHandler(secrets.Key, mode)) { BaseAddress = new Uri("http://127.0.0.1") };
+        var client = new FocusLockApiClient(http, secrets);
+
+        var error = await Assert.ThrowsAsync<FocusLockApiException>(() => client.GetStatusAsync());
+        Assert.Equal(ApiFailureKind.Authentication, error.Kind);
+        Assert.Equal(HttpStatusCode.OK, error.StatusCode);
+        Assert.Equal("Server response authentication failed. Verify you are connected to the genuine FocusLock service.", error.Message);
+    }
+
+    [Fact]
+    public async Task ClientMapsNonJsonContentTypeToApiError()
+    {
+        var secrets = new TestSecretStore();
+        using var http = new HttpClient(new SignedNonJsonHandler(secrets.Key)) { BaseAddress = new Uri("http://127.0.0.1") };
+        var client = new FocusLockApiClient(http, secrets);
+
+        var error = await Assert.ThrowsAsync<FocusLockApiException>(() => client.GetStatusAsync());
+        Assert.Equal(ApiFailureKind.Api, error.Kind);
+        Assert.Equal("The service returned an unsupported response format.", error.Message);
+    }
+
+    [Theory]
+    [InlineData("{not-json", "application/json")]
+    [InlineData("{\"durationMinutes\":10,\"username\":\"Other\"}", "application/json")]
+    [InlineData("null", "application/json")]
+    [InlineData("{\"durationMinutes\":10}", "text/plain")]
+    [InlineData("{\"durationMinutes\":10}", null)]
+    public async Task LockEndpointReturnsStructuredBadRequestForInvalidJsonUnknownPropertyOrContentType(string payload, string? contentType)
+    {
+        await using var f = await ApiFixture.StartAsync();
+        var nonce = RequestSigning.NewNonce();
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        using var request = f.Signed("POST", "/api/lock", bytes, nonce, contentType);
+        using var response = await f.Http.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.True(response.Headers.Contains(RequestSigning.ResponseSignatureHeader));
+        var result = await response.Content.ReadFromJsonAsync<ApiResult>();
+        Assert.NotNull(result);
+        Assert.False(result!.Success);
+        Assert.False(string.IsNullOrWhiteSpace(result.Message));
+        Assert.Equal(0, f.Accounts.Mutations);
+    }
+
+    [Fact]
+    public async Task MiddlewareHandlesClientAbortAndBadRequestBodyCleanly()
+    {
+        var clock = new SecurityTestClock();
+        var secrets = new TestSecretStore();
+        var nonces = new NonceStore(clock);
+        var auth = new RequestAuthenticator(clock, secrets, nonces);
+        var middleware = new AuthenticationMiddleware(_ => Task.CompletedTask);
+
+        // BadHttpRequestException while reading request.Body -> HTTP 400 ApiResult, no 500 crash.
+        var badContext = new DefaultHttpContext();
+        badContext.SetEndpoint(new Endpoint(_ => Task.CompletedTask, new EndpointMetadataCollection(new ProtectedEndpoint()), "protected"));
+        badContext.Request.Method = HttpMethods.Post;
+        badContext.Request.Path = "/api/lock";
+        badContext.Request.Body = new ThrowingStream(new BadHttpRequestException("Truncated chunk"));
+        badContext.Response.Body = new MemoryStream();
+        await middleware.InvokeAsync(badContext, auth, secrets, new NullSecurityAudit(), NullLogger<AuthenticationMiddleware>.Instance);
+        Assert.Equal(StatusCodes.Status400BadRequest, badContext.Response.StatusCode);
+        badContext.Response.Body.Position = 0;
+        var badResult = await JsonSerializer.DeserializeAsync<ApiResult>(badContext.Response.Body, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.NotNull(badResult);
+        Assert.False(badResult!.Success);
+
+        // OperationCanceledException when RequestAborted fires -> clean return without throwing.
+        using var abortedCts = new CancellationTokenSource();
+        abortedCts.Cancel();
+        var abortedContext = new DefaultHttpContext { RequestAborted = abortedCts.Token };
+        abortedContext.SetEndpoint(new Endpoint(_ => Task.CompletedTask, new EndpointMetadataCollection(new ProtectedEndpoint()), "protected"));
+        abortedContext.Request.Method = HttpMethods.Post;
+        abortedContext.Request.Path = "/api/lock";
+        abortedContext.Request.Body = new ThrowingStream(new OperationCanceledException(abortedCts.Token));
+        abortedContext.Response.Body = new MemoryStream();
+        await middleware.InvokeAsync(abortedContext, auth, secrets, new NullSecurityAudit(), NullLogger<AuthenticationMiddleware>.Instance);
+    }
+
+    [Fact]
+    public async Task RateLimiterRejectsExcessiveRequestsWithStructured429()
+    {
+        await using var f = await ApiFixture.StartAsync(rateLimitPermitLimit: 2);
+        Assert.False((await f.Client.GetStatusAsync()).Locked);
+        Assert.False((await f.Client.GetStatusAsync()).Locked);
+
+        using var thirdRequest = f.Signed("GET", "/api/status", []);
+        using var thirdResponse = await f.Http.SendAsync(thirdRequest);
+        Assert.Equal(HttpStatusCode.TooManyRequests, thirdResponse.StatusCode);
+        var result = await thirdResponse.Content.ReadFromJsonAsync<ApiResult>();
+        Assert.NotNull(result);
+        Assert.False(result!.Success);
+    }
+
+    private sealed class SpoofedServerHandler(byte[] key, string mode) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = JsonSerializer.SerializeToUtf8Bytes(new LockStatus(false, null, 0, "SPOOF"), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(body) };
+            response.Content.Headers.ContentType = new("application/json");
+            var requestNonce = request.Headers.GetValues(RequestSigning.NonceHeader).Single();
+            switch (mode)
+            {
+                case "missing":
+                    break;
+                case "tampered":
+                    response.Headers.Add(RequestSigning.ResponseSignatureHeader, Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)));
+                    break;
+                case "wrongStatus":
+                    response.Headers.Add(RequestSigning.ResponseSignatureHeader, Convert.ToBase64String(RequestSigning.SignResponse(key, 201, requestNonce, body)));
+                    break;
+                case "wrongNonce":
+                    response.Headers.Add(RequestSigning.ResponseSignatureHeader, Convert.ToBase64String(RequestSigning.SignResponse(key, 200, RequestSigning.NewNonce(), body)));
+                    break;
+                case "malformed":
+                    response.Headers.Add(RequestSigning.ResponseSignatureHeader, new string('!', 44));
+                    break;
+            }
+            return Task.FromResult(response);
+        }
+    }
+
+    private sealed class SignedNonJsonHandler(byte[] key) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = Encoding.UTF8.GetBytes("<html>Not JSON</html>");
+            var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(body) };
+            response.Content.Headers.ContentType = new("text/plain");
+            var requestNonce = request.Headers.GetValues(RequestSigning.NonceHeader).Single();
+            response.Headers.Add(RequestSigning.ResponseSignatureHeader, Convert.ToBase64String(RequestSigning.SignResponse(key, 200, requestNonce, body)));
+            return Task.FromResult(response);
+        }
+    }
+
+    private sealed class ThrowingStream(Exception exception) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw exception;
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => throw exception;
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private sealed class UnreachableHandler : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => throw new HttpRequestException("Test offline");
@@ -165,12 +346,31 @@ public sealed class AuthenticatedApiTests
         public HttpClient Http { get; private set; } = null!;
         public FocusLockApiClient Client { get; private set; } = null!;
 
-        public static async Task<ApiFixture> StartAsync(bool unavailableSecret = false)
+        public static async Task<ApiFixture> StartAsync(bool unavailableSecret = false, int? rateLimitPermitLimit = null)
         {
             var f = new ApiFixture();
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
             builder.Logging.ClearProviders();
             builder.WebHost.UseTestServer();
+            if (rateLimitPermitLimit is int limit)
+            {
+                builder.Services.AddRateLimiter(options =>
+                {
+                    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                    options.OnRejected = async (context, ct) =>
+                    {
+                        context.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                        await context.HttpContext.Response.WriteAsJsonAsync(new ApiResult(false, "Too many requests."), ct);
+                    };
+                    options.AddPolicy(ApiEndpoints.ProtectedApiRateLimitPolicy, _ =>
+                        RateLimitPartition.GetFixedWindowLimiter("test", _ => new FixedWindowRateLimiterOptions
+                        {
+                            PermitLimit = limit,
+                            Window = TimeSpan.FromMinutes(1),
+                            QueueLimit = 0
+                        }));
+                });
+            }
             builder.Services.AddSingleton<IClock>(f.Clock);
             builder.Services.AddSingleton<ISecretStore>(unavailableSecret ? new UnavailableSecret() : f.Secrets);
             builder.Services.AddSingleton<INonceStore>(new NonceStore(f.Clock));
@@ -180,6 +380,7 @@ public sealed class AuthenticatedApiTests
             { Enabled = true, DryRun = false, TargetUsername = "FocusLockTest" }, f.Accounts, audit: f.Audit));
             f.App = builder.Build();
             f.App.UseRouting();
+            if (rateLimitPermitLimit is not null) f.App.UseRateLimiter();
             f.App.UseMiddleware<AuthenticationMiddleware>();
             f.App.MapFocusLockApi();
             await f.App.StartAsync();
@@ -188,12 +389,12 @@ public sealed class AuthenticatedApiTests
             return f;
         }
 
-        public HttpRequestMessage Signed(string method, string path, byte[] body, string? nonce = null)
+        public HttpRequestMessage Signed(string method, string path, byte[] body, string? nonce = null, string? contentType = "application/json")
         {
             nonce ??= RequestSigning.NewNonce();
             var timestamp = RequestSigning.Timestamp(Clock.UtcNow);
             var request = new HttpRequestMessage(new HttpMethod(method), path) { Content = new ByteArrayContent(body) };
-            request.Content.Headers.ContentType = new("application/json");
+            if (contentType is not null) request.Content.Headers.ContentType = new(contentType);
             request.Headers.Add(RequestSigning.TimestampHeader, timestamp);
             request.Headers.Add(RequestSigning.NonceHeader, nonce);
             request.Headers.Add(RequestSigning.SignatureHeader, Convert.ToBase64String(RequestSigning.Sign(Secrets.Key, method, path, timestamp, nonce, body)));

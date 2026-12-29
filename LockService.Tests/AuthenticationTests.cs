@@ -146,6 +146,110 @@ public sealed class AuthenticationTests
             "\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", canonical);
     }
 
+    [Fact]
+    public void CanonicalResponseEncodingUsesUtf8LfAndNoTrailingNewline()
+    {
+        var nonce = new string('b', 64);
+        var canonical = Encoding.UTF8.GetString(RequestSigning.CanonicalResponseBytes(200, nonce, []));
+        Assert.Equal("FocusLock-HMAC-SHA256-Response-v1\n200\n" + nonce +
+            "\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", canonical);
+    }
+
+    [Fact]
+    public async Task NonceStoreCancelledTokenDoesNotBrickSubsequentRequests()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "FocusLockNonceTests", Guid.NewGuid().ToString("N"), "nonce-cache.json");
+        try
+        {
+            var clock = new SecurityTestClock();
+            var store = new NonceStore(clock, path);
+            var until = clock.UtcNow.ToUnixTimeSeconds() + 121;
+            var nonce1 = RequestSigning.NewNonce();
+            var nonce2 = RequestSigning.NewNonce();
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.TryAcceptAsync(nonce1, until, cts.Token));
+
+            Assert.Equal(NonceResult.Accepted, await store.TryAcceptAsync(nonce1, until, default));
+            Assert.Equal(NonceResult.Replay, await store.TryAcceptAsync(nonce1, until, default));
+            Assert.Equal(NonceResult.Accepted, await store.TryAcceptAsync(nonce2, until, default, durable: false));
+            Assert.Equal(NonceResult.Replay, await store.TryAcceptAsync(nonce2, until, default, durable: false));
+
+            // ExpireAsync flushes dirty non-durable GET nonces so they survive restart too.
+            await store.ExpireAsync(default);
+            Assert.Equal(NonceResult.Replay, await new NonceStore(clock, path).TryAcceptAsync(nonce2, until, default));
+        }
+        finally { if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    }
+
+    [Fact]
+    public async Task NonceStoreTransientWriteFailureRollsBackAndRecovers()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "FocusLockNonceTests", Guid.NewGuid().ToString("N"), "nonce-cache.json");
+        try
+        {
+            var clock = new SecurityTestClock();
+            var store = new NonceStore(clock, path);
+            var until = clock.UtcNow.ToUnixTimeSeconds() + 121;
+            var initialNonce = RequestSigning.NewNonce();
+            var retryNonce = RequestSigning.NewNonce();
+
+            Assert.Equal(NonceResult.Accepted, await store.TryAcceptAsync(initialNonce, until, default));
+
+            // Hold an exclusive lock on the cache file so File.Move fails transiently on Windows.
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Equal(NonceResult.Unavailable, await store.TryAcceptAsync(retryNonce, until, default));
+            }
+
+            // Once the disk is writable again, the store recovers and the rolled-back nonce is accepted.
+            Assert.Equal(NonceResult.Accepted, await store.TryAcceptAsync(retryNonce, until, default));
+            Assert.Equal(NonceResult.Replay, await store.TryAcceptAsync(retryNonce, until, default));
+            Assert.Equal(NonceResult.Replay, await new NonceStore(clock, path).TryAcceptAsync(retryNonce, until, default));
+        }
+        finally { if (Directory.Exists(Path.GetDirectoryName(path))) Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    }
+
+    [Fact]
+    public async Task RequestAuthenticatorReloadsCachedSecretImmediatelyOnKeyRotation()
+    {
+        var clock = new SecurityTestClock();
+        var inner = new TestSecretStore();
+        using var cached = new CachingSecretStore(inner, ttl: TimeSpan.FromMinutes(5), utcNow: () => clock.UtcNow);
+        var nonces = new NonceStore(clock);
+        var auth = new RequestAuthenticator(clock, cached, nonces);
+        var body = Encoding.UTF8.GetBytes("{\"durationMinutes\":15}");
+
+        // First request populates cache with original key.
+        var ts1 = RequestSigning.Timestamp(clock.UtcNow);
+        var nonce1 = RequestSigning.NewNonce();
+        var sig1 = Convert.ToBase64String(RequestSigning.Sign(inner.Key, "POST", "/api/lock", ts1, nonce1, body));
+        Assert.Equal(AuthenticationFailure.None, await auth.AuthenticateAsync("POST", "/api/lock", body, ts1, nonce1, sig1, default));
+
+        // Rotate underlying secret without manually invalidating the cache.
+        inner.Key = RandomNumberGenerator.GetBytes(32);
+        var ts2 = RequestSigning.Timestamp(clock.UtcNow);
+        var nonce2 = RequestSigning.NewNonce();
+        var sig2 = Convert.ToBase64String(RequestSigning.Sign(inner.Key, "POST", "/api/lock", ts2, nonce2, body));
+        Assert.Equal(AuthenticationFailure.None, await auth.AuthenticateAsync("POST", "/api/lock", body, ts2, nonce2, sig2, default));
+    }
+
+    [Fact]
+    public async Task NonceCleanupWorkerSwallowsUnexpectedExceptions()
+    {
+        var worker = new NonceCleanupWorker(new ThrowingNonceStore());
+        await worker.StartAsync(CancellationToken.None);
+        await worker.StopAsync(CancellationToken.None);
+    }
+
+    private sealed class ThrowingNonceStore : INonceStore
+    {
+        public Task<NonceResult> TryAcceptAsync(string nonce, long expiresAtUnixSeconds, CancellationToken ct, bool durable = true) =>
+            Task.FromResult(NonceResult.Accepted);
+        public Task ExpireAsync(CancellationToken ct) => throw new InvalidOperationException("Simulated cleanup failure");
+    }
+
     private sealed class AuthFixture
     {
         public SecurityTestClock Clock { get; } = new();
