@@ -25,7 +25,8 @@ Add-LocalGroupMember -SID 'S-1-5-32-545' -Member "$env:COMPUTERNAME\FocusLockTes
 Get-LocalUser -Name FocusLockTest | Select-Object Name, Enabled, SID
 ```
 
-> ⚠️ **Never** add the target account to `Administrators`, `Backup Operators`, `Account Operators`, or `Server Operators`. FocusLock will refuse to target privileged accounts.
+> [!WARNING]
+> **Never** add the target account to `Administrators`, `Backup Operators`, `Account Operators`, or `Server Operators`. FocusLock will refuse to target privileged accounts.
 
 ---
 
@@ -58,7 +59,8 @@ Run under the local administrator Windows identity that will run `LockService` a
 | `-SecretDirectory` | `%LOCALAPPDATA%\FocusLock\Secrets` | Dedicated directory; script strips inheritance and locks ACL to owner, `SYSTEM`, and `Administrators` (or `SYSTEM` + `Administrators` for `LocalMachine`). |
 | `-Scope` | `CurrentUser` | DPAPI scope: `CurrentUser` or `LocalMachine` (requires elevation). |
 
-> 💡 **Do not** pass plaintext secrets as command-line arguments, commit `.dpapi` files, or store keys in `appsettings.json`. Both `*.dpapi` and `appsettings.Local.json` are gitignored.
+> [!IMPORTANT]
+> **Do not** pass plaintext secrets as command-line arguments, commit `.dpapi` files, or store keys in `appsettings.json`. Both `*.dpapi` and `appsettings.Local.json` are gitignored.
 
 ### Step 3: Configure Local Overrides (Optional)
 
@@ -119,7 +121,8 @@ dotnet run --project LockService --launch-profile LockService -- `
     --Service:GracePeriodSeconds=30
 ```
 
-> ⚠️ Prefer setting `AccountEnforcement:TargetUsername` and `RecoveryAdminUsername` in `appsettings.Local.json` (or machine environment variables) rather than CLI arguments so `Recover-TargetAccount.ps1` automatically reads the exact same configuration.
+> [!WARNING]
+> Prefer setting `AccountEnforcement:TargetUsername` and `RecoveryAdminUsername` in `appsettings.Local.json` (or machine environment variables) rather than CLI arguments so `Recover-TargetAccount.ps1` automatically reads the exact same configuration.
 
 ---
 
@@ -306,7 +309,8 @@ Run from an **elevated 64-bit PowerShell**:
 .\scripts\Set-FocusLockFirewall.ps1 -Action Disable
 ```
 
-> 🛡️ `Set-FocusLockFirewall.ps1` **refuses** `-Profile Public`, `-Profile Any`, and broad `-RemoteAddress` values (`Any`, `*`, `0.0.0.0/0`, `::/0`, `Internet`). You may supply an explicit private CIDR or static admin device IP (e.g. `-RemoteAddress 192.168.1.50/32`). Ensure your home Wi-Fi/Ethernet network is set to **Private** in Windows Network Settings.
+> [!IMPORTANT]
+> `Set-FocusLockFirewall.ps1` **refuses** `-Profile Public`, `-Profile Any`, and broad `-RemoteAddress` values (`Any`, `*`, `0.0.0.0/0`, `::/0`, `Internet`). You may supply an explicit private CIDR or static admin device IP (e.g. `-RemoteAddress 192.168.1.50/32`). Ensure your home Wi-Fi/Ethernet network is set to **Private** in Windows Network Settings.
 
 ---
 
@@ -402,7 +406,8 @@ To manage multiple PCs (e.g., local Named Pipe, local Loopback HTTP, and one or 
 | `MinimizeToTrayOnClose` | `FocusLock__MinimizeToTrayOnClose` | `true` or `false` |
 | `PollIntervalSeconds` | `FocusLock__PollIntervalSeconds` | `1–60` (default `2`) |
 
-> 💡 For `LanMtls` profiles, supply at least one of `TrustedCaPath` or `ServerThumbprint` (40-char SHA-1 thumbprint, or both for pinning + CA chain verification), plus `ClientCertificatePath`. Note that each remote PC can have its own unique shared secret protected into a separate `.dpapi` file via `Set-SharedSecret.ps1`.
+> [!TIP]
+> For `LanMtls` profiles, supply at least one of `TrustedCaPath` or `ServerThumbprint` (40-char SHA-1 or 64-char SHA-256 hex thumbprint, or both for pinning + CA chain verification), plus `ClientCertificatePath`. Note that each remote PC can have its own unique shared secret protected into a separate `.dpapi` file via `Set-SharedSecret.ps1`.
 
 ---
 

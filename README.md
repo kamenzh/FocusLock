@@ -1,118 +1,116 @@
 <div align="center">
 
-# 🔒 FocusLock
+<img src="docs/assets/logo.svg" alt="FocusLock" width="72" height="72" />
+
+# FocusLock
 
 **Safety-first timed Windows account restriction & parental control suite for .NET 9**
 
-*Zero-trust HMAC & mTLS security · Composite Schedules & Daily Quotas · Modern Fluent WPF Dashboard · Embedded Mobile Web PWA · Offline Admin Recovery*
+[![CI](https://img.shields.io/github/actions/workflow/status/kamenzh/FocusLock/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/kamenzh/FocusLock/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/kamenzh/FocusLock?style=flat-square&color=4f46e5)](https://github.com/kamenzh/FocusLock/releases/latest)
+[![.NET 9](https://img.shields.io/badge/.NET-9.0-512BD4?style=flat-square)](https://dotnet.microsoft.com/download/dotnet/9.0)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square)](#prerequisites)
+[![Tests](https://img.shields.io/badge/Tests-351%20passing-16a34a?style=flat-square)](#1-build-and-run-tests)
+[![License](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
-[![FocusLock CI](https://github.com/kamenzh/FocusLock/actions/workflows/ci.yml/badge.svg)](https://github.com/kamenzh/FocusLock/actions/workflows/ci.yml)
-[![.NET 9](https://img.shields.io/badge/.NET-9.0-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/download/dotnet/9.0)
-[![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)](#prerequisites)
-[![Tests](https://img.shields.io/badge/Tests-351%20Passing-2ea44f)](#1-build-and-run-automated-tests)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-
-[Architecture](docs/ARCHITECTURE.md) · [Deployment Guide](docs/DEPLOYMENT.md) · [API Reference](#api-reference) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Capabilities](#capabilities) &nbsp;&middot;&nbsp;
+[Architecture](#architecture) &nbsp;&middot;&nbsp;
+[Quick Start](#quick-start) &nbsp;&middot;&nbsp;
+[Deployment](#production-deployment) &nbsp;&middot;&nbsp;
+[API Reference](#api-reference) &nbsp;&middot;&nbsp;
+[Safety Model](#safety-model--non-goals)
 
 </div>
 
 ---
 
-FocusLock is a hardened, open-source Windows service (`LockService`), Fluent WPF desktop console (`LockController`), and self-hosted Mobile Web PWA (`/app`) built on **.NET 9**. It lets a local administrator enforce timed restrictions, weekly schedules, and daily screen-time quotas on a single configured **Standard (non-administrator) local Windows account** — with crash-safe ownership tracking, cryptographic request/response authentication, and a guaranteed offline recovery path.
+FocusLock is a hardened Windows service (`LockService`), Fluent WPF desktop console (`LockController`), and self-hosted Mobile Web PWA (`/app`) built on .NET 9. It enforces timed lockouts, weekly schedules, and daily screen-time quotas on a single configured **Standard (non-administrator) local Windows account**, backed by crash-safe ownership tracking, bidirectional cryptographic authentication, and a guaranteed offline administrator recovery path.
 
-## ✨ Highlights
+## Capabilities
 
-| Area | Capabilities |
+| Component | Highlights |
 | :--- | :--- |
-| **🛡️ Safety-First Windows Enforcement** | Local SAM account disable/enable (`NetUserSetInfo` level 1008 with pre-existing `UF_LOCKOUT` protection), WTS interactive session logoff (`WTSLogoffSession`), configurable pre-logoff `WTSSendMessage` grace warnings (0–600s + immediate override), and strict refusal to touch `BUILTIN\Administrators`, `Backup Operators`, `Account Operators`, `Server Operators`, built-in/system accounts (RID < 1000), recovery admin, service identity, or domain controllers. |
-| **🔐 Zero-Trust Local & LAN Security** | Bidirectional **HMAC-SHA256** request (`X-FocusLock-Signature`) and response (`X-FocusLock-Response-Signature`) signing, persistent SHA-256 nonce replay cache (`nonce-cache.json`, ±60s clock skew), DPAPI secret storage (`CurrentUser` / `LocalMachine`), Admin-only Windows Named Pipe IPC (`\\.\pipe\FocusLockControl`), NTFS directory ACL hardening, Kestrel limits + sliding-window rate limiting (120 req/min), and opt-in **LAN HTTPS + mTLS** (TLS 1.2/1.3). |
-| **⚙️ Composite Policy Engine** | Bidirectional 1-second reconciliation combining **manual locks** (1–720 min) & **lock extensions** (`POST /api/lock/extend`, up to 24h cap), **weekly DST-safe schedules** (up to 28 windows with overnight wrap), and **daily active-session usage quotas** (weekday/weekend limits 5–1,440 min, 14-day history, admin bonus grants 1–360 min). |
-| **🖥️ Modern Fluent WPF Dashboard** | Dark & Light themes, 4 views (**Overview & Control**, **Weekly Schedule**, **Daily Quota & Usage**, **Security Audit Log**), pure-WPF 14-day usage bar chart, **Multi-PC profile switcher** (`LoopbackHttp`, `NamedPipe`, `LanMtls`), live countdown & grace banners, and System Tray support. |
-| **📱 Embedded Mobile Web PWA** | Served directly by `LockService` at `/app` with installable manifest, service worker (never caches `/api/*`), strict CSP & anti-framing headers, and browser **Web Crypto API** (`SubtleCrypto`) HMAC-SHA256 request signing + response signature verification using ephemeral `sessionStorage` keys. |
-| **📜 Tamper-Evident Audit & Offline Recovery** | Dual SHA-256 **hash-chained JSONL** audit trails (`security-audit.jsonl` + state-only `state-audit.jsonl`) with auth-failure burst throttling (20/s), live chain verification via `GET /api/audit`, and secret-independent offline administrator recovery via `scripts/Recover-TargetAccount.ps1`. |
+| **Account Enforcement** | Disables and re-enables a single local SAM account (`NetUserSetInfo` level 1008 with pre-existing `UF_LOCKOUT` detection), logs off interactive sessions (`WTSLogoffSession`), and delivers configurable pre-logoff countdown warnings via `WTSSendMessage` (0–600s, with immediate override). Strictly refuses to target `Administrators`, `Backup Operators`, `Account Operators`, `Server Operators`, built-in/system accounts (RID < 1000), the recovery admin, the service identity, or domain controllers. |
+| **Zero-Trust Transport & Auth** | Bidirectional **HMAC-SHA256** request (`X-FocusLock-Signature`) and response (`X-FocusLock-Response-Signature`) signing, persistent replay cache (`nonce-cache.json`, ±60s clock skew), DPAPI secret storage (`CurrentUser` / `LocalMachine`) with encrypted in-memory caching, Admin-only Windows Named Pipe IPC (`\\.\pipe\FocusLockControl`), NTFS ACL enforcement, Kestrel limits + sliding-window rate limiting (120 req/min), and opt-in **LAN HTTPS + mTLS** (TLS 1.2/1.3, Client Auth EKU `1.3.6.1.5.5.7.3.2`). |
+| **Composite Policy Engine** | 1-second bidirectional reconciliation loop combining **manual locks** (1–720 min) and **extensions** (`POST /api/lock/extend`, up to 24h cap), **DST-safe weekly schedules** (up to 28 windows with overnight wrap), and **daily active-session quotas** (`WTSActive` tracking, weekday/weekend limits 5–1,440 min, 14-day history, admin bonus grants 1–360 min). |
+| **Fluent WPF Dashboard** | Dark & Light themes, 4 tabs (**Overview & Control**, **Weekly Schedule**, **Daily Quota & Usage**, **Security Audit Log**), pure-WPF 14-day usage bar chart, **Multi-PC profile switcher** (`LoopbackHttp`, `NamedPipe`, `LanMtls`), live countdown & grace banners, and System Tray integration. |
+| **Embedded Mobile Web PWA** | Self-hosted at `/app` with installable manifest, shell-only service worker (never caches `/api/*`), strict CSP & anti-framing headers, and in-browser **Web Crypto API** (`SubtleCrypto`) HMAC request signing and response verification using ephemeral `sessionStorage` keys. |
+| **Tamper-Evident Audit & Recovery** | Dual SHA-256 **hash-chained JSONL** audit trails (`security-audit.jsonl` + state-only `state-audit.jsonl`) with auth-failure burst throttling (20/s), live chain verification (`GET /api/audit`), and secret-independent offline recovery (`scripts/Recover-TargetAccount.ps1`) that preserves the audit hash chain. |
 
 ---
 
-## 🏗️ System Architecture
+## Architecture
 
 ```mermaid
 flowchart LR
     subgraph Clients["Admin Clients"]
-        WPF["LockController (Fluent WPF) - Multi-PC Profiles, Themes, Tray"]
-        PWA["Mobile Web PWA (/app) - Web Crypto HMAC, sessionStorage"]
+        WPF["LockController (WPF) · Multi-PC Profiles, Themes, Tray"]
+        PWA["Mobile Web PWA (/app) · Web Crypto HMAC, sessionStorage"]
     end
 
-    subgraph Transports["Secured Kestrel Transports"]
-        PIPE["Named Pipe IPC (FocusLockControl - SYSTEM & Admins ACL)"]
+    subgraph Transports["Kestrel Transports"]
+        PIPE["Named Pipe (FocusLockControl · SYSTEM & Admins ACL)"]
         LOOP["Loopback HTTP (127.0.0.1:42831)"]
-        MTLS["Opt-In LAN HTTPS + mTLS (Port 42832, TLS 1.2/1.3, Private FW)"]
+        MTLS["Opt-In LAN HTTPS + mTLS (:42832 · TLS 1.2/1.3 · Private FW)"]
     end
 
     subgraph Security["Zero-Trust Pipeline"]
-        RL["Sliding-Window Rate Limiter (120 req/min per IP or Pipe)"]
-        AUTH["AuthenticationMiddleware (HMAC Verify, Replay Check, Response Sign)"]
-        SEC["CachingSecretStore + DPAPI (CurrentUser / LocalMachine)"]
+        RL["Rate Limiter (120 req/min)"]
+        AUTH["AuthenticationMiddleware (HMAC Verify · Replay · Response Sign)"]
+        SEC["CachingSecretStore + DPAPI"]
     end
 
-    subgraph Core["FocusLock Engine (Single Semaphore Gate)"]
+    subgraph Core["Engine (Single Semaphore Gate)"]
         LM["LockManager & Worker (1s)"]
-        POL["CompositeRestrictionPolicy (ManualLock, Schedule, DailyQuota)"]
+        POL["CompositeRestrictionPolicy (Manual · Schedule · Daily Quota)"]
     end
 
-    subgraph OSAndStore["Windows OS & Atomic Persistence"]
-        WIN["WindowsAccountManager + WtsSessionNotifier (SAM & WTS)"]
-        STORE["Atomic JSON Stores (state.json, policies.json, nonce-cache.json, service.lock)"]
+    subgraph OS["Windows OS & Storage"]
+        WIN["WindowsAccountManager + WtsSessionNotifier (SAM / WTS)"]
+        STORE["Atomic JSON Stores (state · policies · nonces · service.lock)"]
         AUDIT["FileSecurityAudit (SHA-256 Hash-Chained JSONL)"]
     end
 
-    WPF --> PIPE
-    WPF --> LOOP
-    WPF --> MTLS
-    PWA --> LOOP
-    PWA --> MTLS
-
-    PIPE --> RL
-    LOOP --> RL
-    MTLS --> RL
-    RL --> AUTH
+    WPF --> PIPE & LOOP & MTLS
+    PWA --> LOOP & MTLS
+    PIPE & LOOP & MTLS --> RL --> AUTH --> LM
     AUTH <--> SEC
-    AUTH --> LM
-
+    AUTH --> AUDIT
     LM <--> POL
     LM --> WIN
     LM <--> STORE
     LM --> AUDIT
-    AUTH --> AUDIT
 ```
 
 ### Two-Phase Crash-Safe Enforcement State Machine
 
-FocusLock never mutates a Windows account without first persisting durable intent, and never re-enables an account it cannot prove it disabled.
+FocusLock persists durable intent before mutating any Windows account and never re-enables an account it cannot prove it disabled.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Unlocked
 
-    Unlocked --> GraceWarning : Manual or policy lock with active session (GracePeriodSeconds > 0)
-    GraceWarning --> Unlocked : Early unlock (GraceCancelled) or policy clears
+    Unlocked --> GraceWarning : Lock with active session (GracePeriodSeconds > 0)
+    GraceWarning --> Unlocked : Early unlock or policy clears
     GraceWarning --> DisablePending : Grace countdown expires
 
-    Unlocked --> DisablePending : Immediate lock or no active session (Real Enforcement)
-    DisablePending --> Unlocked : Disable fails and target verified still enabled (safe rollback)
-    DisablePending --> AccountDisabledByFocusLock : Disable verified, ownership persisted, WTS sessions logged off
+    Unlocked --> DisablePending : Immediate lock or no active session
+    DisablePending --> Unlocked : Disable fails & target verified enabled (safe rollback)
+    DisablePending --> AccountDisabledByFocusLock : Disable verified, ownership saved, WTS sessions logged off
     DisablePending --> RecoveryRequired : Crash mid-disable or uncertain outcome
 
-    AccountDisabledByFocusLock --> Unlocked : Timer or policy ends or early unlock, target re-enabled and verified
-    AccountDisabledByFocusLock --> RecoveryRequired : SID/username conflict, mode mismatch, or enable verify fails
+    AccountDisabledByFocusLock --> Unlocked : Timer/policy ends or early unlock, re-enabled & verified
+    AccountDisabledByFocusLock --> RecoveryRequired : SID/name conflict, mode mismatch, or enable verify fails
 
     RecoveryRequired --> Unlocked : Offline admin runs scripts/Recover-TargetAccount.ps1
 ```
 
-> 📖 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete wire format, canonical HMAC signing specification, Named Pipe & NTFS ACL design, DST-safe schedule merging, and hash-chain verification algorithm.
+> [!NOTE]
+> Full protocol specifications, canonical HMAC wire formats, ACL rules, DST schedule evaluation, and hash-chain verification details live in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ---
 
-## 🚀 Quick Start (5-Minute Local Timer-Only Test)
+## Quick Start
 
 ### Prerequisites
 
@@ -120,67 +118,60 @@ stateDiagram-v2
 - **[.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)** (includes Windows Desktop Runtime for WPF)
 - **64-bit Windows PowerShell 5.1+**
 
-### 1. Build and Run Automated Tests
+### 1. Build and Run Tests
 
-All **351** automated tests (**286** in `LockService.Tests` + **65** in `LockController.Tests`) use fake account managers and temporary directories — they **never** disable or modify real Windows accounts.
+All **351** automated tests (**286** in `LockService.Tests` + **65** in `LockController.Tests`) run against fake account managers and temporary directories — they never modify real Windows accounts.
 
 ```powershell
 dotnet restore FocusLock.sln
-dotnet build FocusLock.sln
-dotnet test FocusLock.sln
+dotnet build FocusLock.sln --configuration Release
+dotnet test FocusLock.sln --configuration Release --no-build
 ```
 
-### 2. Provision the Shared Secret (DPAPI)
+### 2. Provision DPAPI Shared Secrets
 
-Generate a cryptographically random 32-byte key and protect both the service and controller copies under your Windows identity without writing plaintext to disk or shell history:
+Generate a 32-byte key and protect both local copies under your Windows identity without writing plaintext keys to disk or shell history:
 
 ```powershell
 .\scripts\Generate-SharedSecret.ps1 | .\scripts\Set-SharedSecret.ps1 -For Both
 ```
 
-This creates DPAPI `CurrentUser`-encrypted files inside an ACL-restricted `%LOCALAPPDATA%\FocusLock\Secrets\` folder (`service.secret.dpapi` and `controller.secret.dpapi`).
+### 3. Run Locally in Safe Timer-Only Mode
 
-### 3. Start `LockService` in Safe Timer-Only Mode
-
-Run the service against an isolated development state directory with Windows account enforcement disabled:
+Start `LockService` against an isolated development state directory with Windows account enforcement disabled:
 
 ```powershell
-dotnet run --project LockService --launch-profile LockService -- --Service:StateDirectory="$env:LOCALAPPDATA\FocusLock-Dev" --AccountEnforcement:Enabled=false --AccountEnforcement:DryRun=true
+dotnet run --project LockService --launch-profile LockService -- `
+    --Service:StateDirectory="$env:LOCALAPPDATA\FocusLock-Dev" `
+    --AccountEnforcement:Enabled=false `
+    --AccountEnforcement:DryRun=true
 ```
 
-### 4. Launch `LockController` & Open the Mobile Web PWA
+### 4. Launch `LockController` or Open the Web PWA
 
-In a second terminal under the same Windows user:
+In a second terminal under the same Windows account:
 
 ```powershell
 dotnet run --project LockController
 ```
 
-You can also verify the service, replay protection, and embedded Web PWA directly:
+Verify the endpoints directly:
 
-- **Public Health Check**: `http://127.0.0.1:42831/api/health` → `{"status":"ok"}`
-- **Embedded Mobile Web PWA**: `http://127.0.0.1:42831/app` (paste a Base64 secret in the Key modal to sign requests in-browser via Web Crypto)
-- **Replay Protection Check**:
-
-```powershell
-.\scripts\Test-ReplayProtection.ps1
-```
-
-Expect `HTTP 200` on the first signed `GET /api/status` (with `X-FocusLock-Response-Signature`) and `HTTP 401` on the identical replay.
+- **Health check:** `http://127.0.0.1:42831/api/health` → `{"status":"ok"}`
+- **Mobile Web PWA:** `http://127.0.0.1:42831/app`
+- **Replay protection check:** `.\scripts\Test-ReplayProtection.ps1` (expects `HTTP 200` with `X-FocusLock-Response-Signature`, followed by `HTTP 401` on replay)
 
 ---
 
-## 🏭 Production Windows Service & Secure LAN Deployment
+## Production Deployment
 
-When you are ready to run FocusLock automatically as a `LocalSystem` Windows Service with real enforcement, Named Pipe IPC, or opt-in LAN mTLS, follow the step-by-step runbook in **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**.
-
-Quick reference commands (run from an **elevated 64-bit PowerShell**):
+To install FocusLock as an automatic `LocalSystem` Windows Service staged in ACL-hardened `%ProgramFiles%\FocusLock`, enable opt-in LAN mTLS, or pair remote devices, see the full operational runbook in **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**.
 
 ```powershell
 # 1. Publish LockService
 dotnet publish LockService/LockService.csproj -c Release -r win-x64 --self-contained false
 
-# 2. Install as LocalSystem Windows Service (start in DryRun first!)
+# 2. Install as a LocalSystem Windows Service (validate with DryRun first)
 .\scripts\Install-FocusLockService.ps1 `
     -TargetUsername "FocusLockTest" `
     -RecoveryAdminUsername "YourAdminUser" `
@@ -189,78 +180,103 @@ dotnet publish LockService/LockService.csproj -c Release -r win-x64 --self-conta
     -GracePeriodSeconds 60 `
     -GenerateSecret
 
-# 3. (Optional) Mint private Root CA + Server/Client mTLS certs for LAN & Mobile PWA
+# 3. (Optional) Mint private Root CA + Server/Client mTLS certs for LAN & PWA
 .\scripts\New-FocusLockLanCerts.ps1
 
-# 4. (Optional) Allow LAN HTTPS strictly on Private networks (LocalSubnet)
+# 4. (Optional) Open LAN HTTPS strictly on Private networks (LocalSubnet)
 .\scripts\Set-FocusLockFirewall.ps1 -Action Enable -Port 42832 -RemoteAddress LocalSubnet
 
-# 5. Safe uninstall (automatically recovers an active lock before removing service)
+# 5. Safe uninstall (stops service, acquires lease, recovers active lock before removal)
 .\scripts\Uninstall-FocusLockService.ps1 -RecoverTarget
 ```
 
 ---
 
-## 📡 API Reference
+## API Reference
 
-All `/api/*` endpoints except `/api/health` require valid HMAC-SHA256 headers (`X-FocusLock-Timestamp`, `X-FocusLock-Nonce`, `X-FocusLock-Signature`), reject query strings, are rate-limited (120 requests/min sliding window), and return an `X-FocusLock-Response-Signature` header verified by both `FocusLockApiClient` and the `/app` PWA.
+All `/api/*` endpoints except `/api/health` require valid HMAC-SHA256 headers (`X-FocusLock-Timestamp`, `X-FocusLock-Nonce`, `X-FocusLock-Signature`), reject query strings, enforce sliding-window rate limits (120 req/min), and return an authenticated `X-FocusLock-Response-Signature` header.
 
 | Method | Path | Auth | Request Body | Response / Behavior |
 | :--- | :--- | :---: | :--- | :--- |
-| `GET` | `/api/health` | Public | Empty | `200 OK` `{ "status": "ok" }` (no sensitive metadata) |
-| `GET` | `/api/status` | HMAC | Empty | `200 OK` `LockStatus` (state, countdown, grace warning, active restrictions, daily quota summary, transport flags) |
-| `POST` | `/api/lock` | HMAC | `{ "durationMinutes": 1..720, "immediate": false }` | `200 OK` `LockStatus`; starts grace countdown (if configured & active session & `!immediate`) or enforces lock immediately |
-| `POST` | `/api/lock/extend` | HMAC | `{ "additionalMinutes": 1..720 }` | `200 OK` `LockStatus`; extends an active manual lock up to 1,440 min (24h) total remaining |
-| `POST` | `/api/unlock` | HMAC | Empty | `200 OK` `LockStatus`; cancels grace warning or ends manual lock early (refuses `409` if schedule/quota still restricts or recovery is required) |
-| `GET` | `/api/policies/schedule` | HMAC | Empty | `200 OK` `SchedulePolicyConfig` (`enabled`, `timeZoneId`, `restrictedWindows`) |
-| `PUT` | `/api/policies/schedule` | HMAC | `SchedulePolicyConfig` (max 28 `HH:mm` windows) | `200 OK` saved `SchedulePolicyConfig`; immediately reconciles enforcement |
-| `GET` | `/api/policies/quota` | HMAC | Empty | `200 OK` `DailyQuotaStatus` (config, today's summary, 14-day `history`) |
-| `PUT` | `/api/policies/quota` | HMAC | `DailyQuotaConfig` (limits 5..1440 min) | `200 OK` `DailyQuotaStatus`; immediately reconciles enforcement |
-| `POST` | `/api/policies/bonus` | HMAC | `{ "minutes": 1..360 }` | `200 OK` `DailyQuotaStatus`; adds bonus allowance for today and unlocks if quota was the only restriction |
-| `GET` | `/api/audit` | HMAC | Empty | `200 OK` `AuditLogResponse` (`chainValid`, `verifiedEntries`, `brokenAtIndex`, up to 100 latest entries) |
-| `GET` | `/app` | Public* | — | Embedded Mobile Web PWA HTML (`Cache-Control: no-store`, strict CSP, `X-Frame-Options: DENY`). Disabled when `Lan:WebAppEnabled=false` |
-| `GET` | `/app/manifest.json` | Public* | — | PWA Web App Manifest (`application/manifest+json`) |
-| `GET` | `/app/sw.js` | Public* | — | PWA Service Worker (caches shell assets only; never intercepts `/api/*`) |
-| `GET` | `/app/icon.svg` | Public* | — | Vector PWA shield icon (`image/svg+xml`) |
+| `GET` | `/api/health` | Public | Empty | `200 OK` `{ "status": "ok" }` |
+| `GET` | `/api/status` | HMAC | Empty | `200 OK` `LockStatus` (state, countdown, grace, active restrictions, quota, transports) |
+| `POST` | `/api/lock` | HMAC | `{ "durationMinutes": 1..720, "immediate": false }` | `200 OK` `LockStatus`; starts grace countdown or locks immediately |
+| `POST` | `/api/lock/extend` | HMAC | `{ "additionalMinutes": 1..720 }` | `200 OK` `LockStatus`; extends active lock up to 24h total remaining |
+| `POST` | `/api/unlock` | HMAC | Empty | `200 OK` `LockStatus`; cancels grace or ends manual lock (`409` if schedule/quota remains active) |
+| `GET` | `/api/policies/schedule` | HMAC | Empty | `200 OK` `SchedulePolicyConfig` |
+| `PUT` | `/api/policies/schedule` | HMAC | `SchedulePolicyConfig` (max 28 `HH:mm` windows) | `200 OK` saved config; reconciles immediately |
+| `GET` | `/api/policies/quota` | HMAC | Empty | `200 OK` `DailyQuotaStatus` (config, today's summary, 14-day history) |
+| `PUT` | `/api/policies/quota` | HMAC | `DailyQuotaConfig` (limits 5..1440 min) | `200 OK` `DailyQuotaStatus`; reconciles immediately |
+| `POST` | `/api/policies/bonus` | HMAC | `{ "minutes": 1..360 }` | `200 OK` `DailyQuotaStatus`; adds bonus minutes and unlocks if quota was the sole restriction |
+| `GET` | `/api/audit` | HMAC | Empty | `200 OK` `AuditLogResponse` (`chainValid`, `verifiedEntries`, `brokenAtIndex`, latest 100 entries) |
+| `GET` | `/app` | Public\* | — | Embedded Mobile Web PWA (`no-store`, strict CSP, `X-Frame-Options: DENY`) |
+| `GET` | `/app/manifest.json` | Public\* | — | PWA Web App Manifest |
+| `GET` | `/app/sw.js` | Public\* | — | Shell-only Service Worker (`Service-Worker-Allowed: /app`; bypasses `/api/*`) |
+| `GET` | `/app/icon.svg` | Public\* | — | Vector PWA icon |
 
-*\*On the opt-in LAN HTTPS endpoint (`:42832`), Kestrel enforces **mutual TLS** (`RequireClientCertificate = true`) at the TLS handshake before serving `/app*` or `/api/*`.*
+*\*On the opt-in LAN HTTPS endpoint (`:42832`), Kestrel enforces **mutual TLS** (`RequireClientCertificate = true`) before serving `/app*` or `/api/*`.*
 
-**Standard Error Responses:** `401 Unauthorized` (`Authentication failed.` for all auth/replay/skew failures), `400 Bad Request` (validation/JSON errors), `409 Conflict` (enforcement/safety refusal), `429 Too Many Requests` (rate limit), `503 Service Unavailable` (state persistence or signing failure).
+<details>
+<summary><strong>Canonical HMAC-SHA256 Wire Format</strong></summary>
+
+**Request signature** (`X-FocusLock-Signature` = Base64 HMAC-SHA256 over UTF-8 LF-delimited canonical string, no BOM, no trailing newline):
+
+```text
+FocusLock-HMAC-SHA256-v1
+<HTTP_METHOD_UPPERCASE>
+<EXACT_REQUEST_PATH>
+<UNIX_SECONDS_UTC>
+<64_HEX_NONCE>
+<LOWERCASE_SHA256_HEX_OF_RAW_BODY>
+```
+
+**Response signature** (`X-FocusLock-Response-Signature` = Base64 HMAC-SHA256 bound to the caller's request nonce):
+
+```text
+FocusLock-HMAC-SHA256-Response-v1
+<HTTP_STATUS_CODE>
+<REQUEST_64_HEX_NONCE>
+<LOWERCASE_SHA256_HEX_OF_RESPONSE_BODY>
+```
+
+</details>
+
+**Error codes:** `400 Bad Request` (validation/JSON), `401 Unauthorized` (auth/replay/skew), `409 Conflict` (safety/policy refusal), `429 Too Many Requests` (rate limit), `503 Service Unavailable` (persistence/signing error).
 
 ---
 
-## 🛡️ Safety Guarantees & Explicit Non-Goals
+## Safety Model & Non-Goals
 
-FocusLock is intentionally designed so a bug, crash, or misconfiguration can **never** lock an administrator out of their own computer:
+FocusLock is engineered so a bug, crash, or misconfiguration cannot lock an administrator out of their machine:
 
-- **Privileged Accounts Are Off-Limits**: Validates via localized SID resolution (`NetUserGetLocalGroups`, including indirect group membership) and refuses `BUILTIN\Administrators` (`S-1-5-32-544`), `Backup Operators` (`S-1-5-32-551`), `Account Operators` (`S-1-5-32-548`), `Server Operators` (`S-1-5-32-549`), built-in/system accounts (RID < 1000), the configured `RecoveryAdminUsername`, the running service identity, and domain controllers.
-- **No Unowned Account Mutations**: Refuses to lock an account that is already disabled, and refuses to re-enable an account unless `state.json` proves FocusLock disabled it (`AccountDisabledByFocusLock = true`) with a matching username and SID.
-- **Safe Defaults**: Ships with `AccountEnforcement:Enabled = false`, `DryRun = true`, and `Lan:Enabled = false`.
-- **Guaranteed Offline Recovery**: `scripts/Recover-TargetAccount.ps1` runs from an elevated 64-bit PowerShell session without needing HMAC keys, the running service, or network access. It validates the configured Standard account, stops the service, acquires `service.lock`, re-enables only the configured target, verifies it is enabled, and archives `state.json`.
-- **Explicit Non-Goals**: FocusLock **never** executes arbitrary commands or kills arbitrary processes, **never** accepts usernames over HTTP, **never** blocks uninstall, and **never** alters Safe Mode, Windows Recovery Environment (WinRE), BitLocker, UEFI/BIOS, or security software.
+- **Privileged accounts are off-limits** — Resolves localized group names by SID (`NetUserGetLocalGroups`, including indirect membership) and refuses `BUILTIN\Administrators` (`S-1-5-32-544`), `Backup Operators` (`S-1-5-32-551`), `Account Operators` (`S-1-5-32-548`), `Server Operators` (`S-1-5-32-549`), built-in/system SIDs (RID < 1000), `RecoveryAdminUsername`, the service identity, and domain controllers.
+- **No unowned mutations** — Refuses to take ownership of an already-disabled account or clear a pre-existing Windows password lockout (`UF_LOCKOUT`), and refuses to re-enable any account unless `state.json` proves FocusLock disabled it with a matching username and SID.
+- **Safe defaults** — Ships with `AccountEnforcement:Enabled = false`, `DryRun = true`, and `Lan:Enabled = false`.
+- **Guaranteed offline recovery** — `scripts/Recover-TargetAccount.ps1` runs from an elevated 64-bit PowerShell prompt with no HMAC key, running service, or network required. It resolves the service configuration, acquires `service.lock`, re-enables only the verified configured Standard account, appends a hash-chained `RecoveryCompleted` entry to both audit logs, and archives `state.json`.
+- **Explicit non-goals** — FocusLock never runs arbitrary commands, never accepts target usernames over HTTP, never obstructs uninstallation, and never touches Safe Mode, WinRE, BitLocker, UEFI/BIOS, or security software.
 
 ---
 
-## 📂 Repository Layout
+## Project Layout
 
 ```text
 FocusLock.sln
-├── Shared/                   # DTOs, RequestSigning (HMAC v1), DPAPI & CachingSecretStore, FocusLockApiClient & Transports
-├── LockService/              # ASP.NET Core Windows Service, Kestrel IPC/mTLS, LockManager, Policy Engine, SAM/WTS, Audit, /app PWA
-├── LockController/           # Fluent WPF Dashboard (Dark/Light, 4 tabs, 14-day chart, Multi-PC profiles, System Tray)
-├── LockService.Tests/        # 286 automated security, enforcement, policy, LAN mTLS, PWA, and persistence tests
-├── LockController.Tests/     # 65 automated ViewModel, profile/settings, transport, and formatting tests
-├── scripts/                  # Secret provisioning, Windows Service install/uninstall, mTLS PKI, Firewall, Replay test, Recovery
-└── docs/                     # ARCHITECTURE.md & DEPLOYMENT.md
+├── Shared/                # DTOs, RequestSigning (HMAC v1), DPAPI & CachingSecretStore, API client & transports
+├── LockService/           # ASP.NET Core Windows Service, IPC/mTLS, LockManager, Policy Engine, SAM/WTS, Audit, /app PWA
+├── LockController/        # Fluent WPF Dashboard (Dark/Light, 4 tabs, 14-day chart, Multi-PC profiles, System Tray)
+├── LockService.Tests/     # 286 automated security, enforcement, policy, LAN mTLS, PWA, and script tests
+├── LockController.Tests/  # 65 automated ViewModel, profile/settings, transport, and formatting tests
+├── scripts/               # Secret setup, service install/uninstall, mTLS PKI, Firewall, replay test, offline recovery
+└── docs/                  # ARCHITECTURE.md, DEPLOYMENT.md, and SVG brand assets
 ```
 
----
+## Documentation
 
-## 📚 Documentation & Links
-
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Security model, HMAC request/response wire format, Named Pipe & NTFS ACLs, LAN mTLS, two-phase account ownership, composite policy reconciliation, and hash-chained audit format.
-- **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** — Step-by-step setup for Local Dev, Production Windows Service install/uninstall, Secure LAN mTLS + Firewall, Mobile Web PWA pairing, Multi-PC Controller profiles, and Offline Emergency Recovery.
-- **[SECURITY.md](SECURITY.md)** — Safety philosophy, supported versions, and vulnerability reporting.
-- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Development workflow, testing rules, and code style guidelines.
-- **[CHANGELOG.md](CHANGELOG.md)** — Full release history for v1.0.0.
-- **[LICENSE](LICENSE)** — MIT License.
+| Document | Contents |
+| :--- | :--- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Threat model, HMAC v1 wire spec, Named Pipe & NTFS ACLs, LAN mTLS, two-phase enforcement, policy engine, hash-chained audit |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Local dev setup, Windows Service install/uninstall, LAN mTLS PKI & Firewall, Mobile PWA pairing, Multi-PC profiles, offline recovery |
+| [SECURITY.md](SECURITY.md) | Safety philosophy, supported versions, vulnerability reporting |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Local prerequisites, testing rules, pull request standards |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes for v1.0.0 |
+| [LICENSE](LICENSE) | MIT License |
