@@ -2,6 +2,9 @@ using System.ComponentModel;
 using System.IO;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using FocusLock.Companion.Services;
 using FocusLock.Companion.ViewModels;
 
@@ -15,8 +18,10 @@ public partial class MainWindow : Window
     private CompanionViewModel? viewModel;
     private TrayService? trayService;
     private bool allowExit;
+    private bool isSessionEnding;
     private bool isShuttingDown;
     private bool shutdownCompleted;
+    private bool initialized;
 
     public MainWindow() : this(startMinimized: false)
     {
@@ -27,12 +32,24 @@ public partial class MainWindow : Window
         this.startMinimized = startMinimized;
         InitializeComponent();
 
+        if (startMinimized)
+            ShowInTaskbar = false;
+
         if (Application.Current is not null)
             Application.Current.SessionEnding += Current_SessionEnding;
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
+        await InitializeAsync();
+    }
+
+    public async Task InitializeAsync()
+    {
+        if (initialized || isShuttingDown || shutdownCompleted)
+            return;
+        initialized = true;
+
         try
         {
             CompanionSettings settings;
@@ -42,26 +59,51 @@ public partial class MainWindow : Window
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
             {
+                if (isShuttingDown || shutdownCompleted) return;
                 settings = new CompanionSettings();
                 InitializeCompanion(settings);
                 viewModel?.ReportConfigurationError(ex.Message);
+                if (startMinimized && !settings.MinimizeToTrayOnClose)
+                {
+                    ShowInTaskbar = true;
+                    WindowState = WindowState.Minimized;
+                    Show();
+                }
                 return;
             }
+
+            if (isShuttingDown || shutdownCompleted) return;
 
             InitializeCompanion(settings);
             viewModel?.Start();
 
-            if (startMinimized && settings.MinimizeToTrayOnClose)
-                Hide();
+            if (startMinimized && !settings.MinimizeToTrayOnClose)
+            {
+                ShowInTaskbar = true;
+                WindowState = WindowState.Minimized;
+                Show();
+            }
         }
         catch (Exception ex)
         {
-            MessageBox.Show(
-                this,
-                $"Unable to start FocusLock Companion:\n\n{ex.Message}",
-                "FocusLock Companion Error",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
+            if (isShuttingDown || shutdownCompleted) return;
+            if (IsVisible)
+            {
+                MessageBox.Show(
+                    this,
+                    $"Unable to start FocusLock Companion:\n\n{ex.Message}",
+                    "FocusLock Companion Error",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
+            else
+            {
+                MessageBox.Show(
+                    $"Unable to start FocusLock Companion:\n\n{ex.Message}",
+                    "FocusLock Companion Error",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
         }
     }
 
@@ -93,7 +135,9 @@ public partial class MainWindow : Window
 
     private void RestoreFromTray()
     {
-        Show();
+        ShowInTaskbar = true;
+        if (!IsVisible)
+            Show();
         if (WindowState == WindowState.Minimized)
             WindowState = WindowState.Normal;
         Activate();
@@ -101,7 +145,9 @@ public partial class MainWindow : Window
 
     private void BringToFrontUrgent()
     {
-        Show();
+        ShowInTaskbar = true;
+        if (!IsVisible)
+            Show();
         if (WindowState == WindowState.Minimized)
             WindowState = WindowState.Normal;
 
@@ -109,6 +155,39 @@ public partial class MainWindow : Window
         Topmost = true;
         Activate();
         Topmost = previousTopmost;
+    }
+
+    private void ChartScrollViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Handled || Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
+            return;
+
+        if (sender is not DependencyObject source)
+            return;
+
+        var parent = FindParentScrollViewer(source);
+        if (parent is null)
+            return;
+
+        e.Handled = true;
+        var forwarded = new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
+        {
+            RoutedEvent = UIElement.MouseWheelEvent,
+            Source = sender
+        };
+        parent.RaiseEvent(forwarded);
+    }
+
+    private static ScrollViewer? FindParentScrollViewer(DependencyObject child)
+    {
+        var current = VisualTreeHelper.GetParent(child);
+        while (current is not null)
+        {
+            if (current is ScrollViewer scrollViewer)
+                return scrollViewer;
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return null;
     }
 
     private void ExitFromTray()
@@ -120,18 +199,7 @@ public partial class MainWindow : Window
     private void Current_SessionEnding(object? sender, SessionEndingCancelEventArgs e)
     {
         allowExit = true;
-        isShuttingDown = true;
-        shutdownCompleted = true;
-
-        if (viewModel is not null)
-        {
-            viewModel.BringToFrontRequested -= ViewModel_BringToFrontRequested;
-            viewModel.Dispose();
-            viewModel = null;
-        }
-
-        trayService?.Dispose();
-        trayService = null;
+        isSessionEnding = true;
     }
 
     private async void Window_Closing(object? sender, CancelEventArgs e)
@@ -144,6 +212,24 @@ public partial class MainWindow : Window
         }
 
         if (shutdownCompleted) return;
+
+        if (isSessionEnding)
+        {
+            isShuttingDown = true;
+            shutdownCompleted = true;
+
+            if (viewModel is not null)
+            {
+                viewModel.BringToFrontRequested -= ViewModel_BringToFrontRequested;
+                viewModel.Dispose();
+                viewModel = null;
+            }
+
+            trayService?.Dispose();
+            trayService = null;
+            return;
+        }
+
         if (isShuttingDown)
         {
             e.Cancel = true;

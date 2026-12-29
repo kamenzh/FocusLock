@@ -41,7 +41,7 @@ public sealed class WpfDialogService(Func<Window?> ownerProvider) : IDialogServi
         var safeRole = string.IsNullOrWhiteSpace(role) ? "Member" : role.Trim();
         var message =
             $"Revoke access for '{safeName}' ({safeRole})?\n\n" +
-            "Their paired phone or device will immediately lose access to this PC until a new QR invite is issued.";
+            "Revocation is permanent: their paired phone or device will immediately lose access to this PC, and a new family member entry must be created to re-pair.";
 
         var owner = ownerProvider();
         var result = owner is not null
