@@ -68,20 +68,31 @@ public sealed class FamilyPwaTests
     }
 
     [Fact]
-    public void WebAppInlineScriptHandles403WithoutClearingCredentialsAndOmitsMemberHeaderForAdmin()
+    public void WebAppInlineScriptHandles403AfterSignatureVerificationWithoutClearingCredentialsAndOmitsMemberHeaderForAdmin()
     {
         var script = ExtractInlineScript(WebAppAssets.IndexHtml);
 
-        // 403 must throw a PermissionError without signing the user out or clearing stored auth.
+        // 401 may short-circuit before signature verification, but 403 MUST be verified via HMAC first!
+        Assert.DoesNotContain("response.status === 401 || response.status === 403", script, StringComparison.Ordinal);
+        Assert.Contains("if (response.status === 401)", script, StringComparison.Ordinal);
         Assert.Contains("class PermissionError", script, StringComparison.Ordinal);
         Assert.Contains("if (response.status === 403)", script, StringComparison.Ordinal);
         Assert.Contains("is not permitted to perform this action", script, StringComparison.Ordinal);
 
-        var idx403 = script.IndexOf("if (response.status === 403)", StringComparison.Ordinal);
-        var idx401Fallback = script.IndexOf("setConnectionState('auth', 'Auth Failed')", StringComparison.Ordinal);
-        Assert.True(idx403 >= 0 && idx401Fallback > idx403, "403 permission handling must run before 401 Auth Failed handling.");
+        var idx401 = script.IndexOf("if (response.status === 401)", StringComparison.Ordinal);
+        var idxVerify = script.IndexOf("await crypto.subtle.verify(", StringComparison.Ordinal);
+        var idxRefuseUntrusted = script.IndexOf("refusing untrusted response", StringComparison.Ordinal);
+        var idx403 = script.IndexOf("if (response.status === 403)", idxRefuseUntrusted, StringComparison.Ordinal);
+        var idxNotOk = script.IndexOf("if (!response.ok)", idx403, StringComparison.Ordinal);
 
-        var block403 = script[idx403..idx401Fallback];
+        Assert.True(idx401 >= 0 && idxVerify > idx401, "401 handling must precede response signature verification.");
+        Assert.True(idxRefuseUntrusted > idxVerify, "Untrusted response rejection must immediately follow HMAC verify.");
+        Assert.True(idx403 > idxRefuseUntrusted, "403 PermissionError handling must run AFTER X-FocusLock-Response-Signature verification.");
+        Assert.True(idxNotOk > idx403, "403 PermissionError handling must run before generic !response.ok handling.");
+
+        // 403 must NOT clear stored credentials or sign the user out.
+        var block403 = script[idx403..idxNotOk];
+        Assert.Contains("throw new PermissionError", block403, StringComparison.Ordinal);
         Assert.DoesNotContain("clearAllStoredAuth", block403, StringComparison.Ordinal);
         Assert.DoesNotContain("state.cryptoKey = null", block403, StringComparison.Ordinal);
         Assert.DoesNotContain("state.auth = null", block403, StringComparison.Ordinal);

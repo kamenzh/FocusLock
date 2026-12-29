@@ -363,6 +363,49 @@ public sealed class TargetDashboardTests : IDisposable
             using var okResp = await ipv6Fixture.Http.GetAsync("/api/target/dashboard");
             Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
         }
+
+        // Defense-in-depth: requests arriving on Lan.FamilyHttpsPort or Lan.HttpsPort are rejected even on loopback HTTP!
+        var lanSettings = new LanSecuritySettings
+        {
+            Enabled = true,
+            HttpsPort = 42832,
+            FamilyPortalEnabled = true,
+            FamilyHttpsPort = 42833
+        };
+        await using (var familyPortFixture = await TargetApiFixture.StartAsync(
+            Path.Combine(tempDir, "family-port"),
+            simulatedRemoteIp: IPAddress.Loopback,
+            simulatedLocalPort: 42833,
+            lanSettings: lanSettings))
+        {
+            using var dashResp = await familyPortFixture.Http.GetAsync("/api/target/dashboard");
+            Assert.Equal(HttpStatusCode.Forbidden, dashResp.StatusCode);
+
+            using var lockResp = await familyPortFixture.Http.PostAsync(
+                "/api/target/self-lock",
+                new StringContent("{\"durationMinutes\":15}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Forbidden, lockResp.StatusCode);
+        }
+
+        await using (var lanPortFixture = await TargetApiFixture.StartAsync(
+            Path.Combine(tempDir, "lan-port"),
+            simulatedRemoteIp: IPAddress.Loopback,
+            simulatedLocalPort: 42832,
+            lanSettings: lanSettings))
+        {
+            using var dashResp = await lanPortFixture.Http.GetAsync("/api/target/dashboard");
+            Assert.Equal(HttpStatusCode.Forbidden, dashResp.StatusCode);
+        }
+
+        await using (var localHttpPortFixture = await TargetApiFixture.StartAsync(
+            Path.Combine(tempDir, "local-http-port"),
+            simulatedRemoteIp: IPAddress.Loopback,
+            simulatedLocalPort: 42831,
+            lanSettings: lanSettings))
+        {
+            using var dashResp = await localHttpPortFixture.Http.GetAsync("/api/target/dashboard");
+            Assert.Equal(HttpStatusCode.OK, dashResp.StatusCode);
+        }
     }
 
     // --- 6. Self-Lock Execution, Grace Period, DryRun, Audit & Persistence ---
@@ -507,6 +550,98 @@ public sealed class TargetDashboardTests : IDisposable
         Assert.Contains(f.Audit.Entries, e => e.Event == SecurityEvent.LockAccepted && e.ReasonCode == "SelfLock:Finish exam");
     }
 
+    [Fact]
+    public async Task SelfLockCannotShortenCompositeScheduleOrPendingGraceOrPolicyDrivenGrace()
+    {
+        // 1. Active short manual lock (10m) + longer active schedule window (120m: Monday 12:00-14:00 UTC)
+        //    -> SelfLock(30) MUST be refused (409), while SelfLock(180) succeeds!
+        var targetSettings = new TargetDashboardSettings { SelfLockGraceSeconds = 0 };
+        await using (var f = await TargetApiFixture.StartAsync(Path.Combine(tempDir, "composite"), targetSettings: targetSettings))
+        {
+            f.Clock.Now = new DateTimeOffset(2026, 1, 12, 12, 0, 0, TimeSpan.Zero); // Monday 12:00 UTC
+            await f.Manager.LockAsync(10, immediate: true);
+            await f.Manager.UpdateScheduleAsync(new SchedulePolicyConfig(true, "UTC",
+            [
+                new ScheduleWindow(DayOfWeek.Monday, "12:00", "14:00")
+            ]));
+
+            using (var shortResp = await f.Http.PostAsync(
+                "/api/target/self-lock",
+                new StringContent("{\"durationMinutes\":30}", Encoding.UTF8, "application/json")))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, shortResp.StatusCode);
+                var err = await shortResp.Content.ReadFromJsonAsync<ApiResult>(WebJson);
+                Assert.NotNull(err);
+                Assert.Contains("cannot shorten", err.Message, StringComparison.OrdinalIgnoreCase);
+            }
+            Assert.Equal(0, f.Usage.GetTargetStats(f.Clock.Now).SelfLockCount);
+
+            using (var longResp = await f.Http.PostAsync(
+                "/api/target/self-lock",
+                new StringContent("{\"durationMinutes\":180}", Encoding.UTF8, "application/json")))
+            {
+                Assert.Equal(HttpStatusCode.OK, longResp.StatusCode);
+            }
+            Assert.Equal(f.Clock.Now.AddMinutes(180), f.Store.State.LockUntilUtc);
+        }
+
+        // 2. Active grace countdown from manual lock (60m):
+        //    Even after grace expires awaiting next reconcile tick (remainingGrace <= 0), SelfLock(15) MUST be refused (409)!
+        await using (var f = await TargetApiFixture.StartAsync(
+            Path.Combine(tempDir, "grace-expired"),
+            targetSettings: new TargetDashboardSettings { SelfLockGraceSeconds = 10 },
+            gracePeriodSeconds: 60))
+        {
+            var graceStatus = await f.Manager.LockAsync(60, immediate: false);
+            Assert.True(graceStatus.GraceWarningActive);
+
+            // Advance past grace deadline without calling ReconcileAsync yet (remainingGrace <= 0).
+            f.Clock.Now += TimeSpan.FromSeconds(65);
+            using var resp = await f.Http.PostAsync(
+                "/api/target/self-lock",
+                new StringContent("{\"durationMinutes\":15}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Conflict, resp.StatusCode);
+            Assert.Equal(0, f.Usage.GetTargetStats(f.Clock.Now).SelfLockCount);
+
+            // Reconcile enforces the original 60m pending manual lock.
+            await f.Manager.ReconcileAsync();
+            var finalStatus = await f.Manager.GetStatusAsync();
+            Assert.True(finalStatus.Locked);
+            Assert.Equal(f.Clock.Now.AddMinutes(60), finalStatus.LockUntilUtc);
+        }
+
+        // 3. Policy-driven grace (pendingManualLockMinutes is null) from active 120m schedule window:
+        //    SelfLock(30) MUST be refused (409) instead of converting policy grace into a shorter 30m SelfLock!
+        await using (var f = await TargetApiFixture.StartAsync(
+            Path.Combine(tempDir, "policy-grace"),
+            targetSettings: new TargetDashboardSettings { SelfLockGraceSeconds = 10 },
+            gracePeriodSeconds: 60))
+        {
+            f.Clock.Now = new DateTimeOffset(2026, 1, 12, 12, 0, 0, TimeSpan.Zero); // Monday 12:00 UTC
+            await f.Manager.UpdateScheduleAsync(new SchedulePolicyConfig(true, "UTC",
+            [
+                new ScheduleWindow(DayOfWeek.Monday, "12:00", "14:00")
+            ]));
+
+            var policyGrace = await f.Manager.GetStatusAsync();
+            Assert.True(policyGrace.GraceWarningActive);
+
+            using var resp = await f.Http.PostAsync(
+                "/api/target/self-lock",
+                new StringContent("{\"durationMinutes\":30}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Conflict, resp.StatusCode);
+            Assert.Equal(0, f.Usage.GetTargetStats(f.Clock.Now).SelfLockCount);
+
+            // Even after grace expires awaiting reconcile, SelfLock(30) is still refused.
+            f.Clock.Now += TimeSpan.FromSeconds(65);
+            using var respAfterExpiry = await f.Http.PostAsync(
+                "/api/target/self-lock",
+                new StringContent("{\"durationMinutes\":30}", Encoding.UTF8, "application/json"));
+            Assert.Equal(HttpStatusCode.Conflict, respAfterExpiry.StatusCode);
+            Assert.Equal(0, f.Usage.GetTargetStats(f.Clock.Now).SelfLockCount);
+        }
+    }
+
     // --- 8. Strict Input Validation, Disabled Policies & Rate Limiting ---
 
     [Theory]
@@ -641,7 +776,10 @@ public sealed class TargetDashboardTests : IDisposable
             IPAddress? simulatedRemoteIp = null,
             bool simulateHttps = false,
             LockState? initialState = null,
-            int? rateLimitPermitLimit = null)
+            int? rateLimitPermitLimit = null,
+            int? simulatedLocalPort = null,
+            LanSecuritySettings? lanSettings = null,
+            int gracePeriodSeconds = 0)
         {
             var f = new TargetApiFixture();
             if (initialState is not null)
@@ -666,7 +804,8 @@ public sealed class TargetDashboardTests : IDisposable
                 NullLogger<LockManager>.Instance,
                 f.Audit,
                 usage: f.Usage,
-                notifier: f.Notifier);
+                notifier: f.Notifier,
+                gracePeriodSeconds: gracePeriodSeconds);
             await f.Manager.InitializeAsync();
 
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Testing" });
@@ -690,14 +829,18 @@ public sealed class TargetDashboardTests : IDisposable
             builder.Services.AddSingleton<IClock>(f.Clock);
             builder.Services.AddSingleton<ISecurityAudit>(f.Audit);
             builder.Services.AddSingleton(f.Manager);
+            if (lanSettings is not null)
+                builder.Services.AddSingleton(lanSettings);
 
             f.App = builder.Build();
-            if (simulatedRemoteIp is not null || simulateHttps)
+            if (simulatedRemoteIp is not null || simulateHttps || simulatedLocalPort is not null)
             {
                 f.App.Use(async (ctx, next) =>
                 {
                     if (simulatedRemoteIp is not null)
                         ctx.Connection.RemoteIpAddress = simulatedRemoteIp;
+                    if (simulatedLocalPort is int localPort)
+                        ctx.Connection.LocalPort = localPort;
                     if (simulateHttps)
                         ctx.Request.Scheme = "https";
                     await next();

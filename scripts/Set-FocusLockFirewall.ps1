@@ -157,17 +157,11 @@ switch ($Action) {
 
     'Disable' {
         Disable-FocusLockFirewallRule -Name $ruleId -DisplayName $displayName
-
-        if ($FamilyPort -gt 0) {
-            Disable-FocusLockFirewallRule -Name $familyRuleId -DisplayName $familyDisplayName
-        }
+        Disable-FocusLockFirewallRule -Name $familyRuleId -DisplayName $familyDisplayName
     }
 
     'Status' {
         Show-FocusLockFirewallRuleStatus -Name $ruleId -DisplayName $displayName
-
-        if ($FamilyPort -gt 0) {
-            Show-FocusLockFirewallRuleStatus -Name $familyRuleId -DisplayName $familyDisplayName
-        }
+        Show-FocusLockFirewallRuleStatus -Name $familyRuleId -DisplayName $familyDisplayName
     }
 }

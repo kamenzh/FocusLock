@@ -120,7 +120,7 @@ public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Fu
                     if (body.Length > 0) request.Content.Headers.ContentType = new("application/json");
                 }
                 using var response = await http.SendAsync(request, ct);
-                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                if (response.StatusCode == HttpStatusCode.Unauthorized)
                     throw new FocusLockApiException(ApiFailureKind.Authentication, "Authentication failed.", response.StatusCode);
 
                 if (response.StatusCode == HttpStatusCode.TooManyRequests)
@@ -140,6 +140,12 @@ public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Fu
                         try { error = JsonSerializer.Deserialize<ApiResult>(responseBytes, Json); }
                         catch (JsonException) { }
                     }
+                    if (response.StatusCode == HttpStatusCode.Forbidden)
+                        throw new FocusLockApiException(
+                            ApiFailureKind.Api,
+                            string.IsNullOrWhiteSpace(error?.Message) ? "Permission denied." : error.Message,
+                            HttpStatusCode.Forbidden);
+
                     throw new FocusLockApiException(ApiFailureKind.Api, error?.Message ?? $"Request failed ({(int)response.StatusCode}).", response.StatusCode);
                 }
 

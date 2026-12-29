@@ -183,12 +183,16 @@ public sealed class LockManager : IDisposable
                 return Status();
             }
 
+            var effectiveMinutes = pendingManualLockMinutes is int existingPending
+                ? Math.Max(existingPending, minutes)
+                : minutes;
+
             if (gracePeriodSeconds > 0 && !immediate && HasActiveTargetSession(target))
             {
                 if (graceDeadlineUtc is null)
                 {
                     graceDeadlineUtc = clock.UtcNow.AddSeconds(gracePeriodSeconds);
-                    pendingManualLockMinutes = minutes;
+                    pendingManualLockMinutes = effectiveMinutes;
                     NotifyGrace(target, gracePeriodSeconds);
                     return Status();
                 }
@@ -196,12 +200,12 @@ public sealed class LockManager : IDisposable
                 var remainingSeconds = (int)Math.Ceiling((graceDeadlineUtc.Value - clock.UtcNow).TotalSeconds);
                 if (remainingSeconds > 0)
                 {
-                    pendingManualLockMinutes = minutes;
+                    pendingManualLockMinutes = effectiveMinutes;
                     return Status();
                 }
             }
 
-            var next = new LockState(2, true, clock.UtcNow.AddMinutes(minutes))
+            var next = new LockState(2, true, clock.UtcNow.AddMinutes(effectiveMinutes))
             {
                 TargetUsername = target.Username,
                 TargetSid = target.Sid,
@@ -739,6 +743,16 @@ public sealed class LockManager : IDisposable
             if (settings.Enabled && (recoveryRequired || state.IsCorrupt || state.RecoveryRequired || state.DisablePending))
                 throw new EnforcementException("Administrator recovery is required before a self-lock can be applied.");
 
+            const string cannotShortenMessage =
+                "An active restriction with a later or open-ended duration is already in place. Self-lock cannot shorten an active lock.";
+
+            var now = clock.UtcNow;
+            var requestedUntil = now.AddMinutes(minutes);
+            var maxUntil = now.AddMinutes(MaxTotalRemainingMinutes);
+            if (requestedUntil > maxUntil)
+                requestedUntil = maxUntil;
+
+            var (effective, _) = EvaluatePolicy(state, now);
             var auditReason = BuildSelfLockAuditReason(reason);
 
             if (state.Locked || HasAccountObligation)
@@ -746,27 +760,11 @@ public sealed class LockManager : IDisposable
                 if (recoveryRequired || state.IsCorrupt || state.RecoveryRequired || state.DisablePending)
                     throw new EnforcementException("Administrator recovery is required before extending a lock.");
 
-                var now = clock.UtcNow;
-                var requestedUntil = now.AddMinutes(minutes);
-                var maxUntil = now.AddMinutes(MaxTotalRemainingMinutes);
-                if (requestedUntil > maxUntil)
-                    requestedUntil = maxUntil;
+                if (effective.Restricted && (effective.UntilUtc is null || requestedUntil <= effective.UntilUtc.Value))
+                    throw new EnforcementException(cannotShortenMessage);
 
-                DateTimeOffset? existingUntil;
-                if (state.LockUntilUtc is { } storedUntil && storedUntil > DateTimeOffset.UnixEpoch)
-                {
-                    existingUntil = storedUntil;
-                }
-                else
-                {
-                    var (effective, _) = EvaluatePolicy(state, now);
-                    if (effective.Restricted && effective.UntilUtc is null)
-                        throw new EnforcementException("An active lock with a later end time is already in place. Self-lock cannot shorten an active lock.");
-                    existingUntil = effective.UntilUtc ?? state.LockUntilUtc;
-                }
-
-                if (existingUntil is null || requestedUntil <= existingUntil.Value)
-                    throw new EnforcementException("An active lock with a later end time is already in place. Self-lock cannot shorten an active lock.");
+                if (state.LockUntilUtc is { } storedUntil && storedUntil > DateTimeOffset.UnixEpoch && requestedUntil <= storedUntil)
+                    throw new EnforcementException(cannotShortenMessage);
 
                 await SaveAsync(state with { LockUntilUtc = requestedUntil });
                 audit.Record(SecurityEvent.LockAccepted, auditReason);
@@ -774,14 +772,17 @@ public sealed class LockManager : IDisposable
                 return BuildSelfLockResponseUnlocked(accepted: true, message: $"Active lock extended to {minutes} minutes from now.");
             }
 
+            if (effective.Restricted && (effective.UntilUtc is null || requestedUntil <= effective.UntilUtc.Value))
+                throw new EnforcementException(cannotShortenMessage);
+
             if (graceDeadlineUtc is { } existingGrace)
             {
-                var remainingGrace = (int)Math.Ceiling((existingGrace - clock.UtcNow).TotalSeconds);
+                if (pendingManualLockMinutes is int pending && minutes <= pending)
+                    throw new EnforcementException(cannotShortenMessage);
+
+                var remainingGrace = (int)Math.Ceiling((existingGrace - now).TotalSeconds);
                 if (remainingGrace > 0)
                 {
-                    if (pendingManualLockMinutes is int pending && minutes <= pending)
-                        throw new EnforcementException("An active lock with a later end time is already in place. Self-lock cannot shorten an active lock.");
-
                     pendingManualLockMinutes = minutes;
                     audit.Record(SecurityEvent.LockAccepted, auditReason);
                     await RecordSelfLockBestEffortAsync(minutes);
