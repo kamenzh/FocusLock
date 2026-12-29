@@ -1,14 +1,18 @@
 ﻿using System.ComponentModel;
 using System.Security.Principal;
+using LockService.Policies;
+using LockService.Security;
 using Microsoft.Extensions.Logging.Abstractions;
 using Shared;
-using LockService.Security;
 
 namespace LockService;
 
-// One gate orders persistence, OS changes, HTTP requests, and expiration.
+// One gate orders persistence, OS changes, HTTP requests, policy reconciliation, and expiration.
 public sealed class LockManager : IDisposable
 {
+    public const int MaxTotalRemainingMinutes = 1440;
+    private static readonly IReadOnlyList<string>[] CachedRestrictionLists = BuildRestrictionCache();
+
     private readonly IClock clock;
     private readonly ILockStateStore store;
     private readonly AccountEnforcementSettings settings;
@@ -16,14 +20,36 @@ public sealed class LockManager : IDisposable
     private readonly ILogger<LockManager> logger;
     private readonly ISecurityAudit audit;
     private readonly IRestrictionPolicy policy;
+    private readonly UsageTracker usage;
+    private readonly bool ownsUsage;
+    private readonly ISessionNotifier notifier;
+    private readonly int gracePeriodSeconds;
+    private readonly bool namedPipeEnabled;
+    private readonly bool lanEnabled;
+    private readonly string? serviceEnvironment;
     private readonly SemaphoreSlim gate = new(1, 1);
+
     private LockState state = LockState.Unlocked;
     private bool recoveryRequired;
     private string? enforcementMessage;
+    private DateTimeOffset? graceDeadlineUtc;
+    private int? pendingManualLockMinutes;
+    private DateTimeOffset? lastReconcileUtc;
 
-    public LockManager(IClock clock, ILockStateStore store, AccountEnforcementSettings? settings = null,
-        IAccountManager? accounts = null, ILogger<LockManager>? logger = null,
-        ISecurityAudit? audit = null, IRestrictionPolicy? policy = null)
+    public LockManager(
+        IClock clock,
+        ILockStateStore store,
+        AccountEnforcementSettings? settings = null,
+        IAccountManager? accounts = null,
+        ILogger<LockManager>? logger = null,
+        ISecurityAudit? audit = null,
+        IRestrictionPolicy? policy = null,
+        UsageTracker? usage = null,
+        ISessionNotifier? notifier = null,
+        int gracePeriodSeconds = 0,
+        bool namedPipeEnabled = false,
+        bool lanEnabled = false,
+        string? serviceEnvironment = null)
     {
         this.clock = clock;
         this.store = store;
@@ -31,7 +57,19 @@ public sealed class LockManager : IDisposable
         this.accounts = accounts;
         this.logger = logger ?? NullLogger<LockManager>.Instance;
         this.audit = audit ?? new NullSecurityAudit();
-        this.policy = policy ?? new ManualLockPolicy();
+        this.ownsUsage = usage is null;
+        this.usage = usage ?? new UsageTracker();
+        this.policy = policy ?? new CompositeRestrictionPolicy(
+            new ManualLockPolicy(),
+            () => this.usage.ScheduleConfig,
+            this.usage.GetSummary,
+            () => this.usage.QuotaConfig.TimeZoneId);
+        this.notifier = notifier ?? new NullSessionNotifier();
+        this.gracePeriodSeconds = Math.Max(0, gracePeriodSeconds);
+        this.namedPipeEnabled = namedPipeEnabled;
+        this.lanEnabled = lanEnabled;
+        this.serviceEnvironment = serviceEnvironment;
+        this.lastReconcileUtc = clock.UtcNow;
     }
 
     private bool RealEnforcement => settings.Enabled && !settings.DryRun;
@@ -42,6 +80,8 @@ public sealed class LockManager : IDisposable
         await gate.WaitAsync(cancellationToken);
         try
         {
+            await usage.InitializeAsync(cancellationToken);
+            lastReconcileUtc = clock.UtcNow;
             state = await store.LoadAsync(cancellationToken);
             if (state.IsCorrupt || state.RecoveryRequired)
             {
@@ -63,7 +103,7 @@ public sealed class LockManager : IDisposable
                         await RequireRecoveryAsync("An enforced lock exists, but enforcement is disabled or DryRun is on. No account changes were made.");
                         return;
                     }
-                    if (policy.Evaluate(state, clock.UtcNow).Restricted && state.AccountDisabledByFocusLock)
+                    if (EvaluatePolicy(state, clock.UtcNow).Effective.Restricted && state.AccountDisabledByFocusLock)
                     {
                         if (target.Enabled)
                         {
@@ -73,7 +113,7 @@ public sealed class LockManager : IDisposable
                         try { await LogOffTargetSessionsAsync(); }
                         catch (EnforcementException) { /* Keep the expiration recovery path active. */ }
                     }
-                    else if (policy.Evaluate(state, clock.UtcNow).Restricted && state.SimulatedEnforcement)
+                    else if (EvaluatePolicy(state, clock.UtcNow).Effective.Restricted && state.SimulatedEnforcement)
                     {
                         // A dry-run timer can never become a real lock just because configuration changed.
                         enforcementMessage = "Restored a simulated lock; no account changes will be made for this timer.";
@@ -92,7 +132,10 @@ public sealed class LockManager : IDisposable
         finally { gate.Release(); }
     }
 
-    public async Task<LockStatus> LockAsync(int minutes, CancellationToken cancellationToken = default)
+    public Task<LockStatus> LockAsync(int minutes, CancellationToken cancellationToken = default) =>
+        LockAsync(minutes, immediate: false, cancellationToken);
+
+    public async Task<LockStatus> LockAsync(int minutes, bool immediate, CancellationToken cancellationToken = default)
     {
         if (minutes is < 1 or > 720)
             throw new ArgumentOutOfRangeException(nameof(minutes), "Duration must be between 1 and 720 minutes.");
@@ -100,7 +143,7 @@ public sealed class LockManager : IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (state.Locked && !policy.Evaluate(state, clock.UtcNow).Restricted && !(recoveryRequired && state.SchemaVersion == 2))
+            if (state.Locked && !EvaluatePolicy(state, clock.UtcNow).Effective.Restricted && !(recoveryRequired && state.SchemaVersion == 2))
                 await ExpireCoreAsync();
             if (settings.Enabled && recoveryRequired)
                 throw new EnforcementException("Administrator recovery is required before another enforced lock.");
@@ -108,6 +151,7 @@ public sealed class LockManager : IDisposable
                 throw new EnforcementException("An enforced lock already exists. Wait for expiration or use administrator recovery.");
             if (!settings.Enabled)
             {
+                ClearGrace();
                 // Preserve Phase 1 simulation, including corrupt-file replacement, but retain a durable
                 // recovery marker so later enabling enforcement cannot hide a corrupt-state incident.
                 await SaveAsync(new LockState(1, true, clock.UtcNow.AddMinutes(minutes))
@@ -117,26 +161,41 @@ public sealed class LockManager : IDisposable
             }
 
             var target = ValidateTarget(requireEnabled: true);
-            if (settings.DryRun) LogDryRun(target); // Validate session access before accepting the simulation.
+            if (settings.DryRun)
+            {
+                ClearGrace();
+                LogDryRun(target); // Validate session access before accepting the simulation.
+                var simulated = new LockState(2, true, clock.UtcNow.AddMinutes(minutes))
+                {
+                    TargetUsername = target.Username,
+                    TargetSid = target.Sid,
+                    SimulatedEnforcement = true
+                };
+                await SaveAsync(simulated);
+                audit.Record(SecurityEvent.LockAccepted, "DryRun");
+                return Status();
+            }
+
+            if (gracePeriodSeconds > 0 && !immediate && HasActiveTargetSession(target))
+            {
+                graceDeadlineUtc ??= clock.UtcNow.AddSeconds(gracePeriodSeconds);
+                pendingManualLockMinutes = minutes;
+                NotifyGrace(target);
+                return Status();
+            }
+
+            ClearGrace();
             var next = new LockState(2, true, clock.UtcNow.AddMinutes(minutes))
             {
                 TargetUsername = target.Username,
                 TargetSid = target.Sid,
-                DisablePending = !settings.DryRun,
-                SimulatedEnforcement = settings.DryRun
+                DisablePending = true
             };
             // Once intent is durable, finish the transaction even if the HTTP client disconnects.
             await SaveAsync(next);
-            if (RealEnforcement)
-            {
-                await DisableAndRecordAsync();
-                audit.Record(SecurityEvent.LockAccepted, "Enforced");
-                await LogOffTargetSessionsAsync();
-            }
-            else
-            {
-                audit.Record(SecurityEvent.LockAccepted, "DryRun");
-            }
+            await DisableAndRecordAsync();
+            audit.Record(SecurityEvent.LockAccepted, "Enforced");
+            await LogOffTargetSessionsAsync();
             return Status();
         }
         catch (Exception exception) when (IsAccountFailure(exception))
@@ -146,6 +205,258 @@ public sealed class LockManager : IDisposable
             throw new EnforcementException("Account validation or enforcement failed. Check the service log.", exception);
         }
         finally { gate.Release(); }
+    }
+
+    public async Task<LockStatus> ExtendLockAsync(int additionalMinutes, CancellationToken cancellationToken = default)
+    {
+        if (additionalMinutes is < 1 or > 720)
+            throw new ArgumentOutOfRangeException(nameof(additionalMinutes), "Additional duration must be between 1 and 720 minutes.");
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (state.Locked && !EvaluatePolicy(state, clock.UtcNow).Effective.Restricted && !(recoveryRequired && state.SchemaVersion == 2))
+                await ExpireCoreAsync();
+            if (recoveryRequired || state.IsCorrupt || state.RecoveryRequired || state.DisablePending)
+                throw new EnforcementException("Administrator recovery is required before extending a lock.");
+            if (!state.Locked || state.LockUntilUtc is null)
+                throw new EnforcementException("Cannot extend lock because no lock is currently active.");
+
+            var now = clock.UtcNow;
+            var currentDeadline = state.LockUntilUtc.Value > now ? state.LockUntilUtc.Value : now;
+            var newDeadline = currentDeadline.AddMinutes(additionalMinutes);
+            if (newDeadline - now > TimeSpan.FromMinutes(MaxTotalRemainingMinutes))
+                throw new EnforcementException($"Extending this lock would exceed the maximum remaining duration of {MaxTotalRemainingMinutes} minutes (24 hours).");
+
+            await SaveAsync(state with { LockUntilUtc = newDeadline });
+            audit.Record(SecurityEvent.LockAccepted, "Extended");
+            return Status();
+        }
+        finally { gate.Release(); }
+    }
+
+    public async Task ReconcileAsync(CancellationToken cancellationToken = default)
+    {
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            await ReconcileCoreAsync(trackUsage: true, cancellationToken);
+        }
+        finally { gate.Release(); }
+    }
+
+    public SchedulePolicyConfig GetSchedule() => usage.ScheduleConfig;
+
+    public DailyQuotaStatus GetQuotaStatus() => usage.GetStatus(clock.UtcNow);
+
+    public async Task<SchedulePolicyConfig> UpdateScheduleAsync(SchedulePolicyConfig config, CancellationToken cancellationToken = default)
+    {
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            var saved = await usage.UpdateScheduleAsync(config, cancellationToken);
+            await ReconcileCoreAsync(trackUsage: false, cancellationToken);
+            return saved;
+        }
+        finally { gate.Release(); }
+    }
+
+    public async Task<DailyQuotaStatus> UpdateQuotaAsync(DailyQuotaConfig config, CancellationToken cancellationToken = default)
+    {
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            await usage.UpdateQuotaAsync(config, cancellationToken);
+            await ReconcileCoreAsync(trackUsage: false, cancellationToken);
+            return usage.GetStatus(clock.UtcNow);
+        }
+        finally { gate.Release(); }
+    }
+
+    public async Task<DailyQuotaStatus> GrantBonusAsync(int minutes, CancellationToken cancellationToken = default)
+    {
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            await usage.GrantBonusAsync(minutes, clock.UtcNow, cancellationToken);
+            await ReconcileCoreAsync(trackUsage: false, cancellationToken);
+            return usage.GetStatus(clock.UtcNow);
+        }
+        finally { gate.Release(); }
+    }
+
+    private async Task ReconcileCoreAsync(bool trackUsage, CancellationToken cancellationToken)
+    {
+        var now = clock.UtcNow;
+
+        if (trackUsage)
+        {
+            var elapsed = lastReconcileUtc is { } prev ? now - prev : TimeSpan.Zero;
+            lastReconcileUtc = now;
+            if (usage.QuotaEnabled)
+            {
+                var hasActiveSession = false;
+                if (!state.Locked && !HasAccountObligation && elapsed > TimeSpan.Zero)
+                {
+                    hasActiveSession = TryDetectActiveTargetSession();
+                }
+                await usage.RecordActiveTickAsync(now, elapsed, hasActiveSession, cancellationToken);
+            }
+        }
+
+        if (graceDeadlineUtc is { } deadline)
+        {
+            if (now >= deadline)
+            {
+                var manualMinutes = pendingManualLockMinutes;
+                ClearGrace();
+                if (manualMinutes is int mins)
+                {
+                    if (!state.Locked && !recoveryRequired && !HasAccountObligation && RealEnforcement)
+                    {
+                        await EnforceGraceExpiredManualLockAsync(mins);
+                    }
+                }
+                else if (!state.Locked && !recoveryRequired && !HasAccountObligation &&
+                    EvaluatePolicy(state, now).Effective.Restricted)
+                {
+                    await EngagePolicyLockSafeAsync(skipGrace: true);
+                }
+            }
+            else if (pendingManualLockMinutes is null && !EvaluatePolicy(LockState.Unlocked, now).Effective.Restricted)
+            {
+                ClearGrace();
+            }
+        }
+
+        var (decision, _) = EvaluatePolicy(state, now);
+
+        if (decision.Restricted && !state.Locked && !recoveryRequired && !HasAccountObligation && !graceDeadlineUtc.HasValue)
+        {
+            await EngagePolicyLockSafeAsync(skipGrace: false);
+        }
+        else if (!decision.Restricted && state.Locked && !(recoveryRequired && state.SchemaVersion == 2))
+        {
+            await ExpireCoreAsync();
+        }
+    }
+
+    private bool TryDetectActiveTargetSession()
+    {
+        if (accounts is null || !AccountSafety.IsLocalUsername(settings.TargetUsername))
+            return false;
+        try
+        {
+            var target = accounts.GetTargetAccount();
+            if (target is null || !target.Enabled ||
+                !string.Equals(target.Username, settings.TargetUsername, StringComparison.OrdinalIgnoreCase) ||
+                !target.IsLocal || target.IsAdministrator || target.IsBuiltIn || target.IsServiceIdentity)
+            {
+                return false;
+            }
+            return HasActiveTargetSession(target);
+        }
+        catch (Exception ex) when (IsAccountFailure(ex))
+        {
+            logger.LogWarning(ex, "Unable to inspect target sessions for daily quota tracking");
+            return false;
+        }
+    }
+
+    private async Task EnforceGraceExpiredManualLockAsync(int minutes)
+    {
+        try
+        {
+            var target = ValidateTarget(requireEnabled: true);
+            var next = new LockState(2, true, clock.UtcNow.AddMinutes(minutes))
+            {
+                TargetUsername = target.Username,
+                TargetSid = target.Sid,
+                DisablePending = true
+            };
+            await SaveAsync(next);
+            await DisableAndRecordAsync();
+            audit.Record(SecurityEvent.LockAccepted, "Enforced");
+            await LogOffTargetSessionsAsync();
+        }
+        catch (Exception exception) when (IsAccountFailure(exception))
+        {
+            logger.LogError(exception, "Grace-expired manual lock enforcement failed for configured target {Target}", settings.TargetUsername);
+        }
+    }
+
+    private async Task EngagePolicyLockSafeAsync(bool skipGrace)
+    {
+        try
+        {
+            if (!settings.Enabled)
+            {
+                await SaveAsync(new LockState(1, true, DateTimeOffset.UnixEpoch)
+                    { RecoveryRequired = recoveryRequired });
+                audit.Record(SecurityEvent.LockAccepted, "PolicyRestriction");
+                return;
+            }
+
+            var target = ValidateTarget(requireEnabled: true);
+            if (settings.DryRun)
+            {
+                LogDryRun(target);
+                var simulated = new LockState(2, true, DateTimeOffset.UnixEpoch)
+                {
+                    TargetUsername = target.Username,
+                    TargetSid = target.Sid,
+                    SimulatedEnforcement = true
+                };
+                await SaveAsync(simulated);
+                audit.Record(SecurityEvent.LockAccepted, "PolicyRestriction");
+                return;
+            }
+
+            if (!skipGrace && gracePeriodSeconds > 0 && HasActiveTargetSession(target))
+            {
+                graceDeadlineUtc = clock.UtcNow.AddSeconds(gracePeriodSeconds);
+                pendingManualLockMinutes = null;
+                NotifyGrace(target);
+                return;
+            }
+
+            var next = new LockState(2, true, DateTimeOffset.UnixEpoch)
+            {
+                TargetUsername = target.Username,
+                TargetSid = target.Sid,
+                DisablePending = true
+            };
+            await SaveAsync(next);
+            await DisableAndRecordAsync();
+            audit.Record(SecurityEvent.LockAccepted, "PolicyRestriction");
+            await LogOffTargetSessionsAsync();
+        }
+        catch (Exception exception) when (IsAccountFailure(exception))
+        {
+            enforcementMessage = exception.Message;
+            logger.LogError(exception, "Policy-driven restriction enforcement failed for configured target {Target}", settings.TargetUsername);
+        }
+    }
+
+    private bool HasActiveTargetSession(AccountDetails target) =>
+        accounts!.GetInteractiveSessions().Any(s => s.SessionId > 0 && s.AccountSid == target.Sid);
+
+    private void NotifyGrace(AccountDetails target)
+    {
+        try
+        {
+            notifier.NotifyTargetSessions(target, accounts!, gracePeriodSeconds);
+        }
+        catch (Exception ex) when (IsAccountFailure(ex))
+        {
+            logger.LogWarning(ex, "Pre-logoff session notification failed for {Target}; grace countdown remains active", target.Username);
+        }
+    }
+
+    private void ClearGrace()
+    {
+        graceDeadlineUtc = null;
+        pendingManualLockMinutes = null;
     }
 
     private async Task DisableAndRecordAsync(bool preserveOnFailure = false)
@@ -269,7 +580,7 @@ public sealed class LockManager : IDisposable
         await gate.WaitAsync(cancellationToken);
         try
         {
-            if (state.Locked && !policy.Evaluate(state, clock.UtcNow).Restricted && !(recoveryRequired && state.SchemaVersion == 2))
+            if (state.Locked && !EvaluatePolicy(state, clock.UtcNow).Effective.Restricted && !(recoveryRequired && state.SchemaVersion == 2))
             {
                 try { await ExpireCoreAsync(); }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -291,7 +602,7 @@ public sealed class LockManager : IDisposable
 
     private async Task ExpireCoreAsync()
     {
-        if (!state.Locked || policy.Evaluate(state, clock.UtcNow).Restricted || (recoveryRequired && state.SchemaVersion == 2)) return;
+        if (!state.Locked || EvaluatePolicy(state, clock.UtcNow).Effective.Restricted || (recoveryRequired && state.SchemaVersion == 2)) return;
         if (await ReleaseCoreAsync()) audit.Record(SecurityEvent.TimerExpired);
     }
 
@@ -303,9 +614,18 @@ public sealed class LockManager : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (recoveryRequired || state.IsCorrupt || state.RecoveryRequired || state.DisablePending)
                 throw new EnforcementException("Administrator recovery is required; early unlock cannot establish safe account ownership.");
-            // A future composite policy may still restrict access after removing the manual lock.
-            if (policy.Evaluate(LockState.Unlocked, clock.UtcNow).Restricted)
+            // A composite policy may still restrict access after removing the manual lock.
+            if (EvaluatePolicy(LockState.Unlocked, clock.UtcNow).Effective.Restricted)
                 throw new EnforcementException("Another restriction policy still requires the account to remain restricted.");
+
+            if (graceDeadlineUtc.HasValue && !state.Locked)
+            {
+                ClearGrace();
+                audit.Record(SecurityEvent.UnlockAccepted, "GraceCancelled");
+                return Status();
+            }
+
+            ClearGrace();
             var wasLocked = state.Locked;
             if (wasLocked && !await ReleaseCoreAsync())
                 throw new EnforcementException("Unable to safely unlock the configured target. Administrator recovery required.");
@@ -346,7 +666,7 @@ public sealed class LockManager : IDisposable
         }
         await SaveAsync(LockState.Unlocked with { RecoveryRequired = recoveryRequired });
         if (!recoveryRequired) enforcementMessage = null;
-        logger.LogInformation("Manual restriction cleared");
+        logger.LogInformation("Restriction cleared");
         return true;
     }
 
@@ -371,16 +691,32 @@ public sealed class LockManager : IDisposable
         }
     }
 
+    private (RestrictionDecision Effective, IReadOnlyList<RestrictionKind> ActiveSources) EvaluatePolicy(
+        LockState candidate, DateTimeOffset utcNow)
+    {
+        if (policy is CompositeRestrictionPolicy composite)
+            return composite.EvaluateAll(candidate, utcNow);
+        var decision = policy.Evaluate(candidate, utcNow);
+        return decision.Restricted && decision.Source is { } source
+            ? (decision, [source])
+            : (decision, []);
+    }
+
     private static bool IsAccountFailure(Exception exception) => exception is EnforcementException or Win32Exception
         or UnauthorizedAccessException or IdentityNotMappedException or PlatformNotSupportedException;
 
     private LockStatus Status()
     {
-        var decision = policy.Evaluate(state, clock.UtcNow);
+        var now = clock.UtcNow;
+        var (decision, activeSources) = EvaluatePolicy(state, now);
         var locked = decision.Restricted || HasAccountObligation;
         var remaining = decision.UntilUtc is { } until
-            ? Math.Max(0, (long)Math.Ceiling((until - clock.UtcNow).TotalSeconds)) : 0;
+            ? Math.Max(0, (long)Math.Ceiling((until - now).TotalSeconds)) : 0;
         var targetConfigured = AccountSafety.IsLocalUsername(settings.TargetUsername);
+        var graceActive = graceDeadlineUtc.HasValue;
+        var graceRemaining = graceDeadlineUtc is { } deadline
+            ? (int)Math.Max(0, Math.Ceiling((deadline - now).TotalSeconds))
+            : 0;
         return new(locked, decision.UntilUtc, remaining, Environment.MachineName)
         {
             RestrictionSource = decision.Source?.ToString(),
@@ -389,9 +725,56 @@ public sealed class LockManager : IDisposable
             TargetAccountConfigured = targetConfigured,
             TargetUsername = settings.Enabled && targetConfigured ? settings.TargetUsername : null,
             RecoveryRequired = recoveryRequired,
-            EnforcementMessage = enforcementMessage
+            EnforcementMessage = enforcementMessage,
+            GraceWarningActive = graceActive,
+            GraceRemainingSeconds = graceRemaining,
+            ConfiguredGraceSeconds = gracePeriodSeconds,
+            ActiveRestrictions = GetCachedRestrictions(activeSources),
+            DailyQuota = usage.GetSummary(now),
+            NamedPipeEnabled = namedPipeEnabled,
+            LanEnabled = lanEnabled,
+            ServiceEnvironment = serviceEnvironment
         };
     }
 
-    public void Dispose() => gate.Dispose();
+    private static IReadOnlyList<string> GetCachedRestrictions(IReadOnlyList<RestrictionKind> sources)
+    {
+        var mask = 0;
+        for (var i = 0; i < sources.Count; i++)
+        {
+            mask |= sources[i] switch
+            {
+                RestrictionKind.ManualLock => 1,
+                RestrictionKind.ScheduledRestriction => 2,
+                RestrictionKind.DailyAllowance => 4,
+                _ => 0
+            };
+        }
+        return CachedRestrictionLists[mask];
+    }
+
+    private static IReadOnlyList<string>[] BuildRestrictionCache()
+    {
+        var cache = new IReadOnlyList<string>[8];
+        for (var mask = 0; mask < 8; mask++)
+        {
+            if (mask == 0)
+            {
+                cache[mask] = [];
+                continue;
+            }
+            var list = new List<string>(3);
+            if ((mask & 1) != 0) list.Add(nameof(RestrictionKind.ManualLock));
+            if ((mask & 2) != 0) list.Add(nameof(RestrictionKind.ScheduledRestriction));
+            if ((mask & 4) != 0) list.Add(nameof(RestrictionKind.DailyAllowance));
+            cache[mask] = list.ToArray();
+        }
+        return cache;
+    }
+
+    public void Dispose()
+    {
+        gate.Dispose();
+        if (ownsUsage) usage.Dispose();
+    }
 }
