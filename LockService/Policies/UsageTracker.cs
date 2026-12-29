@@ -25,6 +25,7 @@ public sealed class UsageTracker : IDisposable
     private double fractionalSeconds;
     private int secondsSincePersist;
     private string? lastRecordedDateKey;
+    private long usageVersion;
     private bool dirty;
     private bool initialized;
 
@@ -139,27 +140,71 @@ public sealed class UsageTracker : IDisposable
     {
         SchedulePolicyEvaluator.Validate(config);
         var normalized = config with { RestrictedWindows = [.. config.RestrictedWindows] };
-        lock (gate)
+        await persistGate.WaitAsync(cancellationToken);
+        try
         {
-            schedule = normalized;
-            dirty = true;
-            initialized = true;
+            PolicyDocument candidate;
+            long capturedVersion;
+            lock (gate)
+            {
+                capturedVersion = usageVersion;
+                candidate = new PolicyDocument(
+                    1,
+                    normalized with { RestrictedWindows = [.. normalized.RestrictedWindows] },
+                    quota,
+                    new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal));
+            }
+
+            await store.SaveAsync(candidate, cancellationToken);
+
+            lock (gate)
+            {
+                schedule = normalized;
+                initialized = true;
+                if (usageVersion == capturedVersion)
+                {
+                    dirty = false;
+                    secondsSincePersist = 0;
+                }
+            }
+            return normalized;
         }
-        await SaveLatestAsync(cancellationToken);
-        return normalized;
+        finally { persistGate.Release(); }
     }
 
     public async Task<DailyQuotaConfig> UpdateQuotaAsync(DailyQuotaConfig config, CancellationToken cancellationToken = default)
     {
         ValidateQuota(config);
-        lock (gate)
+        await persistGate.WaitAsync(cancellationToken);
+        try
         {
-            quota = config;
-            dirty = true;
-            initialized = true;
+            PolicyDocument candidate;
+            long capturedVersion;
+            lock (gate)
+            {
+                capturedVersion = usageVersion;
+                candidate = new PolicyDocument(
+                    1,
+                    schedule with { RestrictedWindows = [.. schedule.RestrictedWindows] },
+                    config,
+                    new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal));
+            }
+
+            await store.SaveAsync(candidate, cancellationToken);
+
+            lock (gate)
+            {
+                quota = config;
+                initialized = true;
+                if (usageVersion == capturedVersion)
+                {
+                    dirty = false;
+                    secondsSincePersist = 0;
+                }
+            }
+            return config;
         }
-        await SaveLatestAsync(cancellationToken);
-        return config;
+        finally { persistGate.Release(); }
     }
 
     public async Task<DailyQuotaStatus> GrantBonusAsync(int minutes, DateTimeOffset utcNow, CancellationToken cancellationToken = default)
@@ -167,21 +212,53 @@ public sealed class UsageTracker : IDisposable
         if (minutes is < MinBonusMinutes or > MaxBonusMinutes)
             throw new ArgumentOutOfRangeException(nameof(minutes), $"Bonus duration must be between {MinBonusMinutes} and {MaxBonusMinutes} minutes.");
 
-        lock (gate)
+        await persistGate.WaitAsync(cancellationToken);
+        try
         {
-            var tz = SchedulePolicyEvaluator.ResolveTimeZoneOrLocal(quota.TimeZoneId);
-            var localDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(utcNow, tz).DateTime);
-            var key = localDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            var current = usageByDate.TryGetValue(key, out var existing) ? existing : new StoredDailyUsage(0, 0);
-            var nextBonus = Math.Min(10080, current.BonusMinutes + minutes);
-            usageByDate[key] = current with { BonusMinutes = nextBonus };
-            usageByDate = JsonPolicyStore.SanitizeUsage(usageByDate);
-            dirty = true;
-            initialized = true;
-        }
+            PolicyDocument candidate;
+            string key;
+            long capturedVersion;
+            lock (gate)
+            {
+                var tz = SchedulePolicyEvaluator.ResolveTimeZoneOrLocal(quota.TimeZoneId);
+                var localDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(utcNow, tz).DateTime);
+                key = localDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var candidateUsage = new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal);
+                var current = candidateUsage.TryGetValue(key, out var existing) ? existing : new StoredDailyUsage(0, 0);
+                var nextBonus = Math.Min(10080, current.BonusMinutes + minutes);
+                candidateUsage[key] = current with { BonusMinutes = nextBonus };
+                candidateUsage = JsonPolicyStore.SanitizeUsage(candidateUsage);
+                capturedVersion = usageVersion;
+                candidate = new PolicyDocument(
+                    1,
+                    schedule with { RestrictedWindows = [.. schedule.RestrictedWindows] },
+                    quota,
+                    candidateUsage);
+            }
 
-        await SaveLatestAsync(cancellationToken);
-        return GetStatus(utcNow);
+            await store.SaveAsync(candidate, cancellationToken);
+
+            lock (gate)
+            {
+                var current = usageByDate.TryGetValue(key, out var existing) ? existing : new StoredDailyUsage(0, 0);
+                var nextBonus = Math.Min(10080, current.BonusMinutes + minutes);
+                usageByDate[key] = current with { BonusMinutes = nextBonus };
+                usageByDate = JsonPolicyStore.SanitizeUsage(usageByDate);
+                initialized = true;
+                if (usageVersion == capturedVersion)
+                {
+                    dirty = false;
+                    secondsSincePersist = 0;
+                }
+                else
+                {
+                    dirty = true;
+                }
+            }
+
+            return GetStatus(utcNow);
+        }
+        finally { persistGate.Release(); }
     }
 
     public static void ValidateQuota(DailyQuotaConfig config)
@@ -200,35 +277,99 @@ public sealed class UsageTracker : IDisposable
         lock (gate)
         {
             var tz = SchedulePolicyEvaluator.ResolveTimeZoneOrLocal(quota.TimeZoneId);
-            var localDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(utcNow, tz).DateTime);
-            var dateKey = localDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-
-            var rolledOver = lastRecordedDateKey is not null && !string.Equals(lastRecordedDateKey, dateKey, StringComparison.Ordinal);
-            if (rolledOver)
-            {
-                lastRecordedDateKey = dateKey;
-                fractionalSeconds = 0;
-                usageByDate = JsonPolicyStore.SanitizeUsage(usageByDate);
-            }
+            var localEndDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(utcNow, tz).DateTime);
+            var endDateKey = localEndDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
             if (!quota.Enabled || !targetHasActiveSession || elapsed <= TimeSpan.Zero)
             {
-                return rolledOver && dirty;
+                var rolledOverIdle = lastRecordedDateKey is not null && !string.Equals(lastRecordedDateKey, endDateKey, StringComparison.Ordinal);
+                if (rolledOverIdle)
+                {
+                    lastRecordedDateKey = endDateKey;
+                    fractionalSeconds = 0;
+                    usageByDate = JsonPolicyStore.SanitizeUsage(usageByDate);
+                }
+                return rolledOverIdle && dirty;
             }
 
-            lastRecordedDateKey ??= dateKey;
             var clampedSeconds = Math.Min(MaxTickDeltaSeconds, elapsed.TotalSeconds);
+            var tickStartUtc = utcNow - TimeSpan.FromSeconds(clampedSeconds);
+            var localStartDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(tickStartUtc, tz).DateTime);
+            var startDateKey = localStartDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+            var crossedMidnightInTick = localStartDate < localEndDate;
+            var rolledOver = crossedMidnightInTick ||
+                (lastRecordedDateKey is not null && !string.Equals(lastRecordedDateKey, endDateKey, StringComparison.Ordinal));
+
+            if (crossedMidnightInTick)
+            {
+                if (lastRecordedDateKey is not null && !string.Equals(lastRecordedDateKey, startDateKey, StringComparison.Ordinal))
+                {
+                    fractionalSeconds = 0;
+                }
+
+                var midnightUtc = SchedulePolicyEvaluator.LocalToUtc(
+                    localEndDate.ToDateTime(TimeOnly.MinValue),
+                    tz,
+                    preferEarlier: true);
+                var beforeMidnightSeconds = Math.Clamp((midnightUtc - tickStartUtc).TotalSeconds, 0.0, clampedSeconds);
+                var afterMidnightSeconds = Math.Max(0.0, clampedSeconds - beforeMidnightSeconds);
+
+                var totalWholeAdded = 0;
+                fractionalSeconds += beforeMidnightSeconds;
+                var prevWhole = (int)Math.Floor(fractionalSeconds);
+                if (prevWhole > 0)
+                {
+                    AddUsageSecondsUnlocked(startDateKey, prevWhole);
+                    totalWholeAdded += prevWhole;
+                }
+
+                // Reset sub-second remainder across the midnight boundary and apply post-midnight seconds to the new day.
+                fractionalSeconds = afterMidnightSeconds;
+                var nextWhole = (int)Math.Floor(fractionalSeconds);
+                if (nextWhole > 0)
+                {
+                    fractionalSeconds -= nextWhole;
+                    AddUsageSecondsUnlocked(endDateKey, nextWhole);
+                    totalWholeAdded += nextWhole;
+                }
+
+                lastRecordedDateKey = endDateKey;
+                usageByDate = JsonPolicyStore.SanitizeUsage(usageByDate);
+
+                if (totalWholeAdded > 0)
+                {
+                    usageVersion++;
+                    secondsSincePersist = 0;
+                    dirty = true;
+                    return true;
+                }
+
+                return dirty;
+            }
+
+            if (rolledOver)
+            {
+                lastRecordedDateKey = endDateKey;
+                fractionalSeconds = 0;
+                usageByDate = JsonPolicyStore.SanitizeUsage(usageByDate);
+            }
+            else
+            {
+                lastRecordedDateKey ??= endDateKey;
+            }
+
             fractionalSeconds += clampedSeconds;
             var wholeSeconds = (int)Math.Floor(fractionalSeconds);
             if (wholeSeconds <= 0)
                 return rolledOver && dirty;
 
             fractionalSeconds -= wholeSeconds;
-            var current = usageByDate.TryGetValue(dateKey, out var existing) ? existing : new StoredDailyUsage(0, 0);
-            usageByDate[dateKey] = current with { UsedSeconds = current.UsedSeconds + wholeSeconds };
+            AddUsageSecondsUnlocked(endDateKey, wholeSeconds);
             if (usageByDate.Count > JsonPolicyStore.MaxRetainedDays)
                 usageByDate = JsonPolicyStore.SanitizeUsage(usageByDate);
 
+            usageVersion++;
             secondsSincePersist += wholeSeconds;
             dirty = true;
 
@@ -240,6 +381,12 @@ public sealed class UsageTracker : IDisposable
 
             return false;
         }
+    }
+
+    private void AddUsageSecondsUnlocked(string dateKey, int wholeSeconds)
+    {
+        var current = usageByDate.TryGetValue(dateKey, out var existing) ? existing : new StoredDailyUsage(0, 0);
+        usageByDate[dateKey] = current with { UsedSeconds = current.UsedSeconds + wholeSeconds };
     }
 
     private DailyQuotaSummary BuildSummaryUnlocked(DateOnly localDate)
@@ -270,24 +417,24 @@ public sealed class UsageTracker : IDisposable
         try
         {
             PolicyDocument snapshot;
+            long capturedVersion;
             lock (gate)
             {
+                capturedVersion = usageVersion;
                 snapshot = new PolicyDocument(
                     1,
                     schedule with { RestrictedWindows = [.. schedule.RestrictedWindows] },
                     quota,
                     new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal));
-                dirty = false;
-                secondsSincePersist = 0;
             }
-            try
+            await store.SaveAsync(snapshot, cancellationToken);
+            lock (gate)
             {
-                await store.SaveAsync(snapshot, cancellationToken);
-            }
-            catch
-            {
-                lock (gate) dirty = true;
-                throw;
+                if (usageVersion == capturedVersion)
+                {
+                    dirty = false;
+                    secondsSincePersist = 0;
+                }
             }
         }
         finally { persistGate.Release(); }

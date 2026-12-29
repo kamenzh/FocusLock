@@ -106,12 +106,16 @@ public static class SchedulePolicyEvaluator
         if (parsedWindows.Count == 0)
             return new(false, null, null);
 
+        if (IsFullWeekCovered(parsedWindows))
+            return new(true, null, RestrictionKind.ScheduledRestriction);
+
         var localNow = TimeZoneInfo.ConvertTime(utcNow, tz);
         var baseDate = DateOnly.FromDateTime(localNow.DateTime);
         var intervals = new List<(DateTimeOffset StartUtc, DateTimeOffset EndUtc)>();
 
-        // Span yesterday through +8 days so overnight wraps and multi-day adjacent chains merge cleanly.
-        for (var dayOffset = -1; dayOffset <= 8; dayOffset++)
+        // Span yesterday through +15 days (>2 full weeks) so overnight wraps and blocks spanning a
+        // DST spring-forward gap always resolve to their exact finite end UTC instant.
+        for (var dayOffset = -1; dayOffset <= 15; dayOffset++)
         {
             var date = baseDate.AddDays(dayOffset);
             var dow = date.DayOfWeek;
@@ -158,15 +162,53 @@ public static class SchedulePolicyEvaluator
         {
             if (startUtc <= utcNow && utcNow < endUtc)
             {
-                // A continuous block exceeding a full week (+ DST slack) has no finite end.
-                DateTimeOffset? untilUtc = endUtc - startUtc >= TimeSpan.FromDays(7) + TimeSpan.FromHours(2)
-                    ? null
-                    : endUtc;
-                return new(true, untilUtc, RestrictionKind.ScheduledRestriction);
+                return new(true, endUtc, RestrictionKind.ScheduledRestriction);
             }
         }
 
         return new(false, null, null);
+    }
+
+    private static bool IsFullWeekCovered(List<(DayOfWeek Day, TimeOnly Start, TimeOnly End)> parsedWindows)
+    {
+        const int minutesPerDay = 1440;
+        const int minutesPerWeek = 7 * minutesPerDay;
+        Span<int> diff = stackalloc int[minutesPerWeek + 1];
+
+        foreach (var (day, start, end) in parsedWindows)
+        {
+            var dayIndex = (int)day;
+            var dayOffset = dayIndex * minutesPerDay;
+            var startMin = start.Hour * 60 + start.Minute;
+            var endMin = end.Hour * 60 + end.Minute;
+
+            if (end > start)
+            {
+                diff[dayOffset + startMin]++;
+                diff[dayOffset + endMin]--;
+            }
+            else
+            {
+                diff[dayOffset + startMin]++;
+                diff[dayOffset + minutesPerDay]--;
+                if (endMin > 0)
+                {
+                    var nextDayOffset = ((dayIndex + 1) % 7) * minutesPerDay;
+                    diff[nextDayOffset]++;
+                    diff[nextDayOffset + endMin]--;
+                }
+            }
+        }
+
+        var active = 0;
+        for (var minute = 0; minute < minutesPerWeek; minute++)
+        {
+            active += diff[minute];
+            if (active <= 0)
+                return false;
+        }
+
+        return true;
     }
 
     public static DateTimeOffset GetNextLocalMidnightUtc(DateTimeOffset utcNow, TimeZoneInfo tz)
