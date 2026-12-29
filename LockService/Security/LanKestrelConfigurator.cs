@@ -10,6 +10,7 @@ namespace LockService.Security;
 public static class LanKestrelConfigurator
 {
     public const string ServerCertPasswordEnvVar = "Lan__ServerCertificatePassword";
+    private static readonly Oid ClientAuthenticationEku = new("1.3.6.1.5.5.7.3.2");
 
     public static bool ValidateClientCertificate(
         X509Certificate2? clientCert,
@@ -32,6 +33,11 @@ public static class LanKestrelConfigurator
 
         var nowUtc = (utcNow ?? DateTimeOffset.UtcNow).UtcDateTime;
         if (nowUtc < clientCert.NotBefore.ToUniversalTime() || nowUtc > clientCert.NotAfter.ToUniversalTime())
+        {
+            return false;
+        }
+
+        if (!HasValidClientAuthenticationEku(clientCert))
         {
             return false;
         }
@@ -70,6 +76,7 @@ public static class LanKestrelConfigurator
             chain.ChainPolicy.CustomTrustStore.Add(caCert);
             chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
             chain.ChainPolicy.VerificationTime = nowUtc.ToLocalTime();
+            chain.ChainPolicy.ApplicationPolicy.Add(ClientAuthenticationEku);
             if (!chain.Build(clientCert))
             {
                 return false;
@@ -77,6 +84,28 @@ public static class LanKestrelConfigurator
         }
 
         return true;
+    }
+
+    private static bool HasValidClientAuthenticationEku(X509Certificate2 cert)
+    {
+        var hasEkuExtension = false;
+        foreach (var extension in cert.Extensions)
+        {
+            if (extension is X509EnhancedKeyUsageExtension eku)
+            {
+                hasEkuExtension = true;
+                foreach (var oid in eku.EnhancedKeyUsages)
+                {
+                    if (string.Equals(oid.Value, ClientAuthenticationEku.Value, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // If an EKU extension is present, it MUST include Client Authentication (1.3.6.1.5.5.7.3.2).
+        return !hasEkuExtension;
     }
 
     public static void ConfigureLanEndpoint(

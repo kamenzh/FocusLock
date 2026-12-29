@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -75,10 +76,10 @@ public sealed class FileSecurityAudit(IClock clock, ServiceSettings settings, IL
                     AppendChainedEntryUnlocked(StateAuditFileName, StateAuditPreviousFileName, stateChain, now, kind, reasonCode);
                 }
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            catch (Exception exception)
             {
-                // Audit failure must never prevent an already-disabled account from being restored.
-                logger.LogError("Security audit write failed ({ErrorType}); event {Event}. Check audit directory permissions", exception.GetType().Name, kind);
+                // Audit failure must never prevent an already-disabled account from being restored or interrupt enforcement.
+                logger.LogError(exception, "Security audit write failed ({ErrorType}); event {Event}. Check audit log and directory permissions", exception.GetType().Name, kind);
             }
         }
     }
@@ -244,7 +245,9 @@ public sealed class FileSecurityAudit(IClock clock, ServiceSettings settings, IL
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
                 return false;
-            if (!root.TryGetProperty("timestampUtc", out var tsProp) || !tsProp.TryGetDateTimeOffset(out var timestampUtc))
+            if (!root.TryGetProperty("timestampUtc", out var tsProp) ||
+                tsProp.ValueKind != JsonValueKind.String ||
+                !DateTimeOffset.TryParse(tsProp.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var timestampUtc))
                 return false;
             if (!root.TryGetProperty("event", out var eventProp) || eventProp.ValueKind != JsonValueKind.String)
                 return false;

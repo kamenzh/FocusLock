@@ -100,6 +100,9 @@ public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Fu
                 if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                     throw new FocusLockApiException(ApiFailureKind.Authentication, "Authentication failed.", response.StatusCode);
 
+                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                    throw new FocusLockApiException(ApiFailureKind.Api, "Rate limited by the FocusLock service. Slowing down requests…", HttpStatusCode.TooManyRequests);
+
                 var suppliedSignature = ExtractResponseSignature(response);
                 var responseBytes = await ReadBoundedResponseAsync(response, ct);
                 var expectedSignature = RequestSigning.SignResponse(key, (int)response.StatusCode, nonce, responseBytes);

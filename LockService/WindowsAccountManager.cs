@@ -10,7 +10,7 @@ namespace LockService;
 public sealed class WindowsAccountManager(AccountEnforcementSettings settings) : IAccountManager
 {
     private const uint AccountDisable = 0x2;
-    private const uint LockoutFlag = 0x10; // UF_LOCKOUT cannot be written back via NetUserSetInfo level 1008.
+    private const uint LockoutFlag = 0x10; // UF_LOCKOUT: never silently clear an active Windows password-policy lockout.
     private const uint NormalAccount = 0x200;
     private const int ErrorInvalidParameter = 87;
     private const int ErrorWinstationNotFound = 7022;
@@ -58,9 +58,16 @@ public sealed class WindowsAccountManager(AccountEnforcementSettings settings) :
         var raw = ReadUser() ?? throw new EnforcementException("Target disappeared before account update.");
         if (raw.Sid != expectedSid || (!enabled && (raw.Flags & AccountDisable) != 0))
             throw new EnforcementException("Target identity or enabled state changed before account update.");
-        var baseFlags = raw.Flags & ~LockoutFlag;
-        var flags = new Native.UserFlags { Flags = enabled ? baseFlags & ~AccountDisable : baseFlags | AccountDisable };
+        var flags = new Native.UserFlags { Flags = ComputeUpdatedUserFlags(raw.Flags, enabled) };
         Check(Native.NetUserSetInfo(null, settings.TargetUsername, 1008, ref flags, out _), "NetUserSetInfo");
+    }
+
+    public static uint ComputeUpdatedUserFlags(uint currentFlags, bool enabled)
+    {
+        if ((currentFlags & LockoutFlag) != 0)
+            throw new EnforcementException(
+                "Target account is currently locked out by Windows password policy (UF_LOCKOUT). Resolve the lockout via administrator tools before modifying account state.");
+        return enabled ? currentFlags & ~AccountDisable : currentFlags | AccountDisable;
     }
 
     public IReadOnlyList<AccountSession> GetInteractiveSessions()
@@ -78,7 +85,7 @@ public sealed class WindowsAccountManager(AccountEnforcementSettings settings) :
                 string? sid;
                 try { sid = SessionSid(session.SessionId); }
                 catch (Exception exception) when (exception is Win32Exception or IdentityNotMappedException) { continue; }
-                if (sid is not null) sessions.Add(new(session.SessionId, sid));
+                if (sid is not null) sessions.Add(new(session.SessionId, sid, IsActive: session.State == WtsActive));
             }
             return sessions;
         }

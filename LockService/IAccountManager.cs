@@ -4,7 +4,7 @@ namespace LockService;
 public sealed record AccountDetails(string Username, string Sid, bool IsLocal, bool Enabled,
     bool IsAdministrator, bool IsBuiltIn, bool IsServiceIdentity);
 
-public sealed record AccountSession(int SessionId, string AccountSid);
+public sealed record AccountSession(int SessionId, string AccountSid, bool IsActive = true);
 
 // Implementations are bound to configuration. Mutation methods never accept a username.
 public interface IAccountManager

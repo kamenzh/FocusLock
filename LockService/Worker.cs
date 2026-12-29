@@ -22,5 +22,16 @@ public sealed class Worker(LockManager manager, ILogger<Worker> logger) : Backgr
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally
+        {
+            try
+            {
+                await manager.FlushAsync(CancellationToken.None);
+            }
+            catch (Exception exception)
+            {
+                logger.LogError(exception, "Unable to flush pending policy usage state during shutdown");
+            }
+        }
     }
 }

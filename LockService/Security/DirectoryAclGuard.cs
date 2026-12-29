@@ -73,22 +73,18 @@ public static class DirectoryAclGuard
             if (!Directory.Exists(fullPath)) return false;
 
             var directoryInfo = new DirectoryInfo(fullPath);
+            var trustedSids = new HashSet<SecurityIdentifier>(GetAllowedSids());
+
+            // Verify the directory owner itself is a trusted principal (LocalSystem, BuiltinAdministrators,
+            // or the current process user). An untrusted owner can rewrite the DACL via WRITE_DAC.
+            var ownerSecurity = directoryInfo.GetAccessControl(AccessControlSections.Owner);
+            if (ownerSecurity.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier ownerSid ||
+                !IsTrustedPrincipal(ownerSid, trustedSids))
+            {
+                return false;
+            }
+
             var accessSecurity = directoryInfo.GetAccessControl(AccessControlSections.Access);
-
-            var allowedSids = new HashSet<SecurityIdentifier>(GetAllowedSids());
-            try
-            {
-                var ownerSecurity = directoryInfo.GetAccessControl(AccessControlSections.Owner);
-                if (ownerSecurity.GetOwner(typeof(SecurityIdentifier)) is SecurityIdentifier ownerSid)
-                {
-                    allowedSids.Add(ownerSid);
-                }
-            }
-            catch (Exception exception) when (exception is UnauthorizedAccessException or PrivilegeNotHeldException)
-            {
-                // Fall back to SYSTEM + Administrators + current user SID if owner query is restricted.
-            }
-
             var rules = accessSecurity.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
             var hasAllowRule = false;
             foreach (FileSystemAccessRule rule in rules)
@@ -97,8 +93,7 @@ public static class DirectoryAclGuard
                 hasAllowRule = true;
 
                 if (rule.IdentityReference is not SecurityIdentifier sid) return false;
-                if (ForbiddenBroadSids.Any(broad => broad.Equals(sid))) return false;
-                if (!allowedSids.Contains(sid)) return false;
+                if (!IsTrustedPrincipal(sid, trustedSids)) return false;
             }
 
             return hasAllowRule;
@@ -108,6 +103,16 @@ public static class DirectoryAclGuard
             return false;
         }
     }
+
+    public static bool IsTrustedOwner(SecurityIdentifier? ownerSid)
+    {
+        if (ownerSid is null) return false;
+        var trustedSids = new HashSet<SecurityIdentifier>(GetAllowedSids());
+        return IsTrustedPrincipal(ownerSid, trustedSids);
+    }
+
+    private static bool IsTrustedPrincipal(SecurityIdentifier sid, HashSet<SecurityIdentifier> trustedSids) =>
+        !ForbiddenBroadSids.Any(broad => broad.Equals(sid)) && trustedSids.Contains(sid);
 
     private static List<SecurityIdentifier> GetAllowedSids()
     {

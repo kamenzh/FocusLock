@@ -143,7 +143,7 @@ builder.Services.AddHostedService<Worker>();
 builder.Services.AddHostedService<NonceCleanupWorker>();
 
 var app = builder.Build();
-using var stateLease = new StateDirectoryLease(settings);
+using var stateLease = new StateDirectoryLease(settings, app.Logger);
 
 // Startup diagnostics log non-fatal readiness warnings without blocking expiration or /api/health.
 await StartupDiagnostics.RunStartupChecksAsync(
