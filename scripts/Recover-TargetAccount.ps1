@@ -10,22 +10,43 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if (-not [Environment]::Is64BitProcess) {
+    throw 'Run Recover-TargetAccount.ps1 from 64-bit Windows PowerShell.'
+}
+
+function Get-JsonSectionValue {
+    param([object]$Object, [string]$Section, [string]$Property)
+    if ($null -eq $Object) { return $null }
+    $sectionProp = $Object.PSObject.Properties[$Section]
+    if ($null -eq $sectionProp -or $null -eq $sectionProp.Value) { return $null }
+    $valueProp = $sectionProp.Value.PSObject.Properties[$Property]
+    if ($null -eq $valueProp) { return $null }
+    return $valueProp.Value
+}
+
 # Recovery reads data only. It never evaluates configuration as PowerShell code.
 $configFile = (Resolve-Path -LiteralPath $ConfigurationPath).Path
 $config = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
-$target = [string]$config.AccountEnforcement.TargetUsername
-$recovery = [string]$config.AccountEnforcement.RecoveryAdminUsername
-$directory = [string]$config.Service.StateDirectory
+$target = ''
+$recovery = ''
+$directory = '%ProgramData%\FocusLock'
+
+$value = Get-JsonSectionValue $config 'AccountEnforcement' 'TargetUsername'
+if ($null -ne $value) { $target = [string]$value }
+$value = Get-JsonSectionValue $config 'AccountEnforcement' 'RecoveryAdminUsername'
+if ($null -ne $value) { $recovery = [string]$value }
+$value = Get-JsonSectionValue $config 'Service' 'StateDirectory'
+if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string]$value)) { $directory = [string]$value }
+
 $overrideFile = Join-Path (Split-Path $configFile -Parent) "appsettings.$Environment.json"
 if (Test-Path -LiteralPath $overrideFile) {
     $overrides = Get-Content -LiteralPath $overrideFile -Raw | ConvertFrom-Json
-    if ($overrides.PSObject.Properties['AccountEnforcement']) {
-        if ($overrides.AccountEnforcement.PSObject.Properties['TargetUsername']) { $target = [string]$overrides.AccountEnforcement.TargetUsername }
-        if ($overrides.AccountEnforcement.PSObject.Properties['RecoveryAdminUsername']) { $recovery = [string]$overrides.AccountEnforcement.RecoveryAdminUsername }
-    }
-    if ($overrides.PSObject.Properties['Service'] -and $overrides.Service.PSObject.Properties['StateDirectory']) {
-        $directory = [string]$overrides.Service.StateDirectory
-    }
+    $value = Get-JsonSectionValue $overrides 'AccountEnforcement' 'TargetUsername'
+    if ($null -ne $value) { $target = [string]$value }
+    $value = Get-JsonSectionValue $overrides 'AccountEnforcement' 'RecoveryAdminUsername'
+    if ($null -ne $value) { $recovery = [string]$value }
+    $value = Get-JsonSectionValue $overrides 'Service' 'StateDirectory'
+    if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string]$value)) { $directory = [string]$value }
 }
 # Match standard service environment overrides. Command-line state overrides must be supplied here too.
 if (Test-Path Env:AccountEnforcement__TargetUsername) { $target = $env:AccountEnforcement__TargetUsername }
@@ -33,7 +54,11 @@ if (Test-Path Env:AccountEnforcement__RecoveryAdminUsername) { $recovery = $env:
 if (Test-Path Env:Service__StateDirectory) { $directory = $env:Service__StateDirectory }
 if ($StateDirectory) { $directory = $StateDirectory }
 $directory = [Environment]::ExpandEnvironmentVariables($directory)
-if (-not [IO.Path]::IsPathRooted($directory)) { throw 'StateDirectory must be an absolute path.' }
+if ([string]::IsNullOrWhiteSpace($directory) -or
+    -not [IO.Path]::IsPathRooted($directory) -or
+    $directory -notmatch '^([A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)') {
+    throw 'StateDirectory must be a fully-qualified absolute path.'
+}
 $directory = [IO.Path]::GetFullPath($directory)
 if ([string]::IsNullOrWhiteSpace($target) -or $target -ne $target.Trim() -or $target.Length -gt 20 -or
     $target.EndsWith('.') -or $target -match '[\\/"\[\]:|<>+=;,?*@\x00-\x1f]') {
@@ -41,10 +66,11 @@ if ([string]::IsNullOrWhiteSpace($target) -or $target -ne $target.Trim() -or $ta
 }
 if ($target -eq $recovery) { throw 'Refusing to operate on the configured recovery administrator.' }
 
-# Include indirect local group membership and resolve the localized administrators name by SID.
+# Include indirect local group membership and resolve localized privileged group names by SID.
 if (-not ('FocusLockRecoveryGroups' -as [type])) {
 Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -54,8 +80,16 @@ public static class FocusLockRecoveryGroups {
         out IntPtr buffer, uint length, out uint read, out uint total);
     [DllImport("Netapi32.dll")] static extern uint NetApiBufferFree(IntPtr buffer);
     public static bool IsAdministrator(string user) {
+        var privileged = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var admin = ((NTAccount)new SecurityIdentifier("S-1-5-32-544").Translate(typeof(NTAccount))).Value;
-        admin = admin.Substring(admin.IndexOf('\\') + 1);
+        privileged.Add(admin.Substring(admin.IndexOf('\\') + 1));
+        string[] optionalSids = new[] { "S-1-5-32-551", "S-1-5-32-548", "S-1-5-32-549" };
+        foreach (string sid in optionalSids) {
+            try {
+                var name = ((NTAccount)new SecurityIdentifier(sid).Translate(typeof(NTAccount))).Value;
+                privileged.Add(name.Substring(name.IndexOf('\\') + 1));
+            } catch (IdentityNotMappedException) { }
+        }
         IntPtr buffer;
         uint read, total;
         uint code = NetUserGetLocalGroups(null, user, 0, 1, out buffer, uint.MaxValue, out read, out total);
@@ -64,7 +98,7 @@ public static class FocusLockRecoveryGroups {
             if (read != total) throw new InvalidOperationException("Incomplete group membership results.");
             for (int i = 0; i < read; i++) {
                 string group = Marshal.PtrToStringUni(Marshal.ReadIntPtr(buffer, i * IntPtr.Size));
-                if (string.Equals(group, admin, StringComparison.OrdinalIgnoreCase)) return true;
+                if (group != null && privileged.Contains(group)) return true;
             }
             return false;
         } finally { if (buffer != IntPtr.Zero) NetApiBufferFree(buffer); }
@@ -138,5 +172,18 @@ try {
         Write-Host "Archiving active state to $backup"
         Move-Item -LiteralPath $stateFile -Destination $backup -ErrorAction Stop
     } else { Write-Host 'No active state file exists.' }
+    try {
+        $auditDirectory = Join-Path $directory 'audit'
+        New-Item -ItemType Directory -Path $auditDirectory -Force | Out-Null
+        $auditFile = Join-Path $auditDirectory 'security-audit.jsonl'
+        $auditEntry = [ordered]@{
+            timestampUtc = [DateTimeOffset]::UtcNow.ToString('O', [Globalization.CultureInfo]::InvariantCulture)
+            event = 'RecoveryCompleted'
+            reasonCode = 'AdminRecoveryScript'
+        } | ConvertTo-Json -Compress
+        [IO.File]::AppendAllText($auditFile, $auditEntry + "`n", (New-Object Text.UTF8Encoding $false))
+    } catch {
+        Write-Warning "Recovery succeeded, but writing the security audit entry failed: $($_.Exception.Message)"
+    }
     Write-Host 'Recovery completed. The service remains stopped. Review configuration before restarting it.'
 } finally { if ($lease) { $lease.Dispose() } }

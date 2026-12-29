@@ -10,9 +10,14 @@ public sealed class Worker(LockManager manager, ILogger<Worker> logger) : Backgr
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
                 try { await manager.ExpireAsync(stoppingToken); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
                     logger.LogError(exception, "Unable to persist expiration; will retry");
+                }
+                catch (Exception exception)
+                {
+                    logger.LogError(exception, "Unexpected error during expiration check; worker will continue running");
                 }
             }
         }

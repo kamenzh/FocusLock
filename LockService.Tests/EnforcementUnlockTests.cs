@@ -1,4 +1,5 @@
 ﻿using LockService;
+using LockService.Security;
 using Xunit;
 
 namespace LockService.Tests;
@@ -121,6 +122,17 @@ public sealed partial class EnforcementTests
         Assert.Empty(f.Accounts.Mutations);
         Assert.True(f.Store.State.AccountDisabledByFocusLock);
         Assert.False(f.Accounts.Target!.Enabled);
+    }
+
+    [Fact]
+    public async Task UnlockRecordsEarlyUnlockAndAlreadyUnlockedAuditReasonCodes()
+    {
+        var f = new Fixture();
+        await f.Manager.LockAsync(30);
+        await f.Manager.UnlockAsync();
+        await f.Manager.UnlockAsync();
+        var unlockEvents = f.Audit.Entries.Where(e => e.Event == SecurityEvent.UnlockAccepted).ToList();
+        Assert.Equal(new[] { (SecurityEvent.UnlockAccepted, (string?)"EarlyUnlock"), (SecurityEvent.UnlockAccepted, (string?)"AlreadyUnlocked") }, unlockEvents);
     }
 
     private sealed class OtherRestrictionPolicy : IRestrictionPolicy

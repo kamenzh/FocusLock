@@ -7,7 +7,7 @@ using LockService.Security;
 namespace LockService;
 
 // One gate orders persistence, OS changes, HTTP requests, and expiration.
-public sealed class LockManager
+public sealed class LockManager : IDisposable
 {
     private readonly IClock clock;
     private readonly ILockStateStore store;
@@ -45,7 +45,7 @@ public sealed class LockManager
             state = await store.LoadAsync(cancellationToken);
             if (state.IsCorrupt || state.RecoveryRequired)
             {
-                RequireRecovery("State is corrupt or marked for recovery; account operations are blocked.");
+                await RequireRecoveryAsync("State is corrupt or marked for recovery; account operations are blocked.");
                 return;
             }
             if (state.SchemaVersion == 2)
@@ -55,12 +55,12 @@ public sealed class LockManager
                     var target = ValidatePersistedTarget();
                     if (state.DisablePending)
                     {
-                        RequireRecovery("A disable attempt was interrupted before success was recorded. Ownership is uncertain.");
+                        await RequireRecoveryAsync("A disable attempt was interrupted before success was recorded. Ownership is uncertain.");
                         return;
                     }
                     if (HasAccountObligation && !RealEnforcement)
                     {
-                        RequireRecovery("An enforced lock exists, but enforcement is disabled or DryRun is on. No account changes were made.");
+                        await RequireRecoveryAsync("An enforced lock exists, but enforcement is disabled or DryRun is on. No account changes were made.");
                         return;
                     }
                     if (policy.Evaluate(state, clock.UtcNow).Restricted && state.AccountDisabledByFocusLock)
@@ -68,7 +68,7 @@ public sealed class LockManager
                         if (target.Enabled)
                         {
                             await SaveAsync(state with { DisablePending = true, AccountDisabledByFocusLock = false });
-                            await DisableAndRecordAsync();
+                            await DisableAndRecordAsync(preserveOnFailure: true);
                         }
                         try { await LogOffTargetSessionsAsync(); }
                         catch (EnforcementException) { /* Keep the expiration recovery path active. */ }
@@ -82,7 +82,8 @@ public sealed class LockManager
                 }
                 catch (Exception exception) when (IsAccountFailure(exception))
                 {
-                    RequireRecovery("Startup enforcement could not be safely completed.", exception);
+                    if (!recoveryRequired)
+                        await RequireRecoveryAsync("Startup enforcement could not be safely completed.", exception);
                     return;
                 }
             }
@@ -99,6 +100,8 @@ public sealed class LockManager
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (state.Locked && !policy.Evaluate(state, clock.UtcNow).Restricted && !(recoveryRequired && state.SchemaVersion == 2))
+                await ExpireCoreAsync();
             if (settings.Enabled && recoveryRequired)
                 throw new EnforcementException("Administrator recovery is required before another enforced lock.");
             if (HasAccountObligation)
@@ -127,9 +130,13 @@ public sealed class LockManager
             if (RealEnforcement)
             {
                 await DisableAndRecordAsync();
+                audit.Record(SecurityEvent.LockAccepted, "Enforced");
                 await LogOffTargetSessionsAsync();
             }
-            audit.Record(SecurityEvent.LockAccepted, settings.DryRun ? "DryRun" : "Enforced");
+            else
+            {
+                audit.Record(SecurityEvent.LockAccepted, "DryRun");
+            }
             return Status();
         }
         catch (Exception exception) when (IsAccountFailure(exception))
@@ -141,7 +148,7 @@ public sealed class LockManager
         finally { gate.Release(); }
     }
 
-    private async Task DisableAndRecordAsync()
+    private async Task DisableAndRecordAsync(bool preserveOnFailure = false)
     {
         try
         {
@@ -155,6 +162,11 @@ public sealed class LockManager
         }
         catch (Exception exception) when (IsAccountFailure(exception))
         {
+            if (preserveOnFailure)
+            {
+                await RequireRecoveryAsync("Startup re-disable failed; active lock retained for administrator recovery.", exception);
+                throw new EnforcementException("Startup account re-disable failed. Active lock retained; administrator recovery required.", exception);
+            }
             // Never infer ownership merely because the account is disabled after an error.
             // Roll back only when it is positively verified to still be enabled.
             try
@@ -164,11 +176,11 @@ public sealed class LockManager
                     await SaveAsync(LockState.Unlocked);
                     logger.LogWarning("Failed disable rolled back; target remains enabled. No sessions were logged off");
                 }
-                else RequireRecovery("Disable outcome is uncertain; no sessions were logged off.", exception);
+                else await RequireRecoveryAsync("Disable outcome is uncertain; no sessions were logged off.", exception);
             }
             catch (Exception rollbackError) when (IsAccountFailure(rollbackError) || rollbackError is IOException)
             {
-                RequireRecovery("Could not safely roll back the disable intent.", rollbackError);
+                await RequireRecoveryAsync("Could not safely roll back the disable intent.", rollbackError);
             }
             throw new EnforcementException("Account disable failed. No sessions were logged off. Check status and service logs for recovery instructions.", exception);
         }
@@ -179,13 +191,14 @@ public sealed class LockManager
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            RequireRecovery("Account was disabled, but success could not be persisted. Intent was retained; administrator recovery is required.", exception);
+            await RequireRecoveryAsync("Account was disabled, but success could not be persisted. Intent was retained; administrator recovery is required.", exception);
             throw new EnforcementException("Account disabled but state update failed. Administrator recovery required; no sessions were logged off.", exception);
         }
     }
 
     private Task LogOffTargetSessionsAsync()
     {
+        List<Exception>? failures = null;
         try
         {
             var target = ValidatePersistedTarget();
@@ -193,16 +206,29 @@ public sealed class LockManager
                 throw new EnforcementException("Refusing session logoff without a verified enforced disable.");
             foreach (var session in accounts!.GetInteractiveSessions().Where(s => s.SessionId > 0 && s.AccountSid == target.Sid))
             {
-                accounts.LogOffTargetSession(session.SessionId, target.Sid);
-                logger.LogInformation("Requested logout of target {Target} interactive session {Session}", target.Username, session.SessionId);
+                try
+                {
+                    accounts.LogOffTargetSession(session.SessionId, target.Sid);
+                    logger.LogInformation("Requested logout of target {Target} interactive session {Session}", target.Username, session.SessionId);
+                }
+                catch (Exception exception) when (IsAccountFailure(exception))
+                {
+                    logger.LogError(exception, "Failed to request logout of target {Target} interactive session {Session}", target.Username, session.SessionId);
+                    (failures ??= []).Add(exception);
+                }
             }
         }
         catch (Exception exception) when (IsAccountFailure(exception))
         {
+            (failures ??= []).Add(exception);
+        }
+        if (failures is { Count: > 0 })
+        {
             // Keep the recorded ownership and deadline so expiration can still restore access.
+            var inner = failures.Count == 1 ? failures[0] : new AggregateException(failures);
             enforcementMessage = "Target disabled, but session logout was incomplete. The expiration timer remains active.";
-            logger.LogError(exception, "{Message}", enforcementMessage);
-            throw new EnforcementException(enforcementMessage, exception);
+            logger.LogError(inner, "{Message}", enforcementMessage);
+            throw new EnforcementException(enforcementMessage, inner);
         }
         return Task.CompletedTask;
     }
@@ -241,7 +267,18 @@ public sealed class LockManager
     public async Task<LockStatus> GetStatusAsync(CancellationToken cancellationToken = default)
     {
         await gate.WaitAsync(cancellationToken);
-        try { return Status(); }
+        try
+        {
+            if (state.Locked && !policy.Evaluate(state, clock.UtcNow).Restricted && !(recoveryRequired && state.SchemaVersion == 2))
+            {
+                try { await ExpireCoreAsync(); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogError(exception, "Unable to persist expiration during status check");
+                }
+            }
+            return Status();
+        }
         finally { gate.Release(); }
     }
 
@@ -269,9 +306,10 @@ public sealed class LockManager
             // A future composite policy may still restrict access after removing the manual lock.
             if (policy.Evaluate(LockState.Unlocked, clock.UtcNow).Restricted)
                 throw new EnforcementException("Another restriction policy still requires the account to remain restricted.");
-            if (state.Locked && !await ReleaseCoreAsync())
+            var wasLocked = state.Locked;
+            if (wasLocked && !await ReleaseCoreAsync())
                 throw new EnforcementException("Unable to safely unlock the configured target. Administrator recovery required.");
-            audit.Record(SecurityEvent.UnlockAccepted);
+            audit.Record(SecurityEvent.UnlockAccepted, wasLocked ? "EarlyUnlock" : "AlreadyUnlocked");
             return Status();
         }
         finally { gate.Release(); }
@@ -302,7 +340,7 @@ public sealed class LockManager
             }
             catch (Exception exception) when (IsAccountFailure(exception))
             {
-                RequireRecovery("Could not safely restore the target. State retained for administrator recovery.", exception);
+                await RequireRecoveryAsync("Could not safely restore the target. State retained for administrator recovery.", exception);
                 return false;
             }
         }
@@ -318,11 +356,19 @@ public sealed class LockManager
         state = next;
     }
 
-    private void RequireRecovery(string message, Exception? exception = null)
+    private async Task RequireRecoveryAsync(string message, Exception? exception = null)
     {
         recoveryRequired = true;
         enforcementMessage = message + " Stop the service and use scripts/Recover-TargetAccount.ps1 from an administrator session.";
         logger.LogError(exception, "RECOVERY REQUIRED: {Message}", enforcementMessage);
+        if (!state.IsCorrupt && !state.RecoveryRequired)
+        {
+            try { await SaveAsync(state with { RecoveryRequired = true }); }
+            catch (Exception saveError) when (saveError is IOException or UnauthorizedAccessException)
+            {
+                logger.LogError(saveError, "Unable to persist RecoveryRequired marker");
+            }
+        }
     }
 
     private static bool IsAccountFailure(Exception exception) => exception is EnforcementException or Win32Exception
@@ -331,17 +377,21 @@ public sealed class LockManager
     private LockStatus Status()
     {
         var decision = policy.Evaluate(state, clock.UtcNow);
+        var locked = decision.Restricted || HasAccountObligation;
         var remaining = decision.UntilUtc is { } until
             ? Math.Max(0, (long)Math.Ceiling((until - clock.UtcNow).TotalSeconds)) : 0;
-        return new(decision.Restricted, decision.UntilUtc, remaining, Environment.MachineName)
+        var targetConfigured = AccountSafety.IsLocalUsername(settings.TargetUsername);
+        return new(locked, decision.UntilUtc, remaining, Environment.MachineName)
         {
             RestrictionSource = decision.Source?.ToString(),
             EnforcementEnabled = settings.Enabled,
             DryRun = settings.DryRun,
-            TargetAccountConfigured = AccountSafety.IsLocalUsername(settings.TargetUsername),
-            TargetUsername = AccountSafety.IsLocalUsername(settings.TargetUsername) ? settings.TargetUsername : null,
+            TargetAccountConfigured = targetConfigured,
+            TargetUsername = settings.Enabled && targetConfigured ? settings.TargetUsername : null,
             RecoveryRequired = recoveryRequired,
             EnforcementMessage = enforcementMessage
         };
     }
+
+    public void Dispose() => gate.Dispose();
 }

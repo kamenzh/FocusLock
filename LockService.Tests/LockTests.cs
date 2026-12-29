@@ -121,6 +121,46 @@ public sealed class LockTests : IDisposable
     public void RejectsNonLoopbackListeners(string address) =>
         Assert.Throws<InvalidOperationException>(() => new ServiceSettings { ListenAddress = address }.Validate());
 
+    [Fact]
+    public async Task GetStatusAfterDeadlineExpiresTimerImmediately()
+    {
+        using var manager = Manager();
+        await manager.LockAsync(1);
+        clock.UtcNow = clock.UtcNow.AddMinutes(1);
+        var status = await manager.GetStatusAsync();
+        Assert.False(status.Locked);
+        Assert.Null(status.LockUntilUtc);
+        Assert.Equal(0, status.RemainingSeconds);
+        Assert.Equal(LockState.Unlocked, await Store().LoadAsync(default));
+    }
+
+    [Fact]
+    public async Task LockRightAfterDeadlineExpiresPreviousTimerAndStartsNewOne()
+    {
+        using var manager = Manager();
+        await manager.LockAsync(1);
+        clock.UtcNow = clock.UtcNow.AddMinutes(1);
+        var next = await manager.LockAsync(10);
+        Assert.True(next.Locked);
+        Assert.Equal(clock.UtcNow.AddMinutes(10), next.LockUntilUtc);
+        Assert.Equal(600, next.RemainingSeconds);
+    }
+
+    [Fact]
+    public async Task TimerOnlyStatusDoesNotPopulateTargetUsername()
+    {
+        using var manager = new LockManager(clock, Store(), new AccountEnforcementSettings
+        {
+            Enabled = false,
+            DryRun = true,
+            TargetUsername = "FocusLockTest"
+        });
+        var status = await manager.GetStatusAsync();
+        Assert.False(status.EnforcementEnabled);
+        Assert.True(status.TargetAccountConfigured);
+        Assert.Null(status.TargetUsername);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
