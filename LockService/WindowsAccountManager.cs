@@ -14,6 +14,7 @@ public sealed class WindowsAccountManager(AccountEnforcementSettings settings) :
     private const uint NormalAccount = 0x200;
     private const int ErrorInvalidParameter = 87;
     private const int ErrorWinstationNotFound = 7022;
+    private const uint WarningMessageBoxStyle = 0x00040030; // MB_OK | MB_ICONWARNING | MB_TOPMOST
     private const int WtsActive = 0;
     private const int WtsConnected = 1;
     private const int WtsConnectQuery = 2;
@@ -103,6 +104,38 @@ public sealed class WindowsAccountManager(AccountEnforcementSettings settings) :
         if (!Native.WTSLogoffSession(IntPtr.Zero, sessionId, false))
         {
             var error = LastError("WTSLogoffSession");
+            if (error.NativeErrorCode is ErrorWinstationNotFound or ErrorInvalidParameter) return;
+            throw error;
+        }
+    }
+
+    public void SendSessionWarning(int sessionId, string expectedSid, string title, string message, int timeoutSeconds)
+    {
+        RequireRealEnforcement();
+        AccountSafety.Validate(settings, GetTargetAccount(), requireEnabled: false, expectedSid);
+        if (sessionId <= 0) throw new EnforcementException("Refusing session warning: invalid session identifier.");
+        ArgumentException.ThrowIfNullOrWhiteSpace(title);
+        ArgumentException.ThrowIfNullOrWhiteSpace(message);
+        if (timeoutSeconds < 0) throw new ArgumentOutOfRangeException(nameof(timeoutSeconds), "Timeout must be non-negative.");
+
+        // Session IDs can be reused. Resolve identity again immediately before sending the warning.
+        string? currentSid;
+        try { currentSid = SessionSid(sessionId); }
+        catch (Win32Exception exception) when (exception.NativeErrorCode is ErrorWinstationNotFound or ErrorInvalidParameter)
+        {
+            return; // Session already ended naturally.
+        }
+        if (currentSid is null) return; // Session ended or no longer hosts a local user.
+        if (!string.Equals(currentSid, expectedSid, StringComparison.Ordinal))
+            throw new EnforcementException("Refusing session warning: session no longer belongs to the configured target.");
+
+        // WTSSendMessageW expects lengths in BYTES (UTF-16 characters * 2).
+        var titleBytesLen = checked(title.Length * sizeof(char));
+        var messageBytesLen = checked(message.Length * sizeof(char));
+        if (!Native.WTSSendMessage(IntPtr.Zero, sessionId, title, titleBytesLen, message, messageBytesLen,
+            WarningMessageBoxStyle, timeoutSeconds, out _, wait: false))
+        {
+            var error = LastError("WTSSendMessage");
             if (error.NativeErrorCode is ErrorWinstationNotFound or ErrorInvalidParameter) return;
             throw error;
         }
@@ -231,6 +264,19 @@ public sealed class WindowsAccountManager(AccountEnforcementSettings settings) :
         [DllImport("Wtsapi32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool WTSLogoffSession(IntPtr server, int session, [MarshalAs(UnmanagedType.Bool)] bool wait);
+        [DllImport("Wtsapi32.dll", EntryPoint = "WTSSendMessageW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool WTSSendMessage(
+            IntPtr server,
+            int sessionId,
+            string title,
+            int titleLengthBytes,
+            string message,
+            int messageLengthBytes,
+            uint style,
+            int timeoutSeconds,
+            out int response,
+            [MarshalAs(UnmanagedType.Bool)] bool wait);
         [DllImport("Wtsapi32.dll")]
         internal static extern void WTSFreeMemory(IntPtr buffer);
     }
