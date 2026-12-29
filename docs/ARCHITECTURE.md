@@ -13,8 +13,8 @@ FocusLock is split into three production assemblies and two test suites in [`Foc
 | **`Shared`** | Public DTOs (`LockModels.cs`, `PolicyModels.cs`), canonical HMAC-SHA256 signing (`RequestSigning`), DPAPI & in-memory encrypted secret caching (`DpapiSecretStore`, `CachingSecretStore`), and `FocusLockApiClient` + `FocusLockTransport` (`LoopbackHttp`, `NamedPipe`, `LanMtls`). DTOs never hold key material. |
 | **`LockService`** | ASP.NET Core Kestrel host + Windows Service (`Microsoft.Extensions.Hosting.WindowsServices`). Hosts the authenticated REST API, embedded Mobile Web PWA (`/app*`), 1-second policy reconciliation `Worker`, 15-second `NonceCleanupWorker`, `LockManager`, `WindowsAccountManager`, `WtsSessionNotifier`, atomic JSON stores, and hash-chained `FileSecurityAudit`. |
 | **`LockController`** | Fluent WPF desktop dashboard supporting Dark/Light themes, 4 tabs (`Overview & Control`, `Weekly Schedule`, `Daily Quota & Usage`, `Security Audit Log`), multi-PC profiles (`ControllerSettings`), and System Tray integration (`TrayIconService`). |
-| **`LockService.Tests`** | 264 deterministic tests covering HMAC/replay, DPAPI/audit hash chains, two-phase enforcement state machines, Win32 safety rules, Named Pipe/NTFS ACLs, composite policies, LAN mTLS, and PWA endpoints using fakes. |
-| **`LockController.Tests`** | 40 automated tests covering `ControllerSettings` / profile validation, `MainViewModel`, sub-ViewModels (`Schedule`, `Quota`, `Audit`), and time formatting. |
+| **`LockService.Tests`** | 286 deterministic tests covering HMAC/replay, DPAPI/audit hash chains, two-phase enforcement state machines, Win32 safety rules, Named Pipe/NTFS ACLs, composite policies, LAN mTLS EKU validation, PWA endpoints, and PowerShell scripts using fakes. |
+| **`LockController.Tests`** | 65 automated tests covering `ControllerSettings` / profile validation, mTLS SHA-1/SHA-256 transport pinning, `MainViewModel`, sub-ViewModels (`Schedule`, `Quota`, `Audit`), and time formatting. |
 
 ### Single-Gate Concurrency & Exclusive State Lease
 

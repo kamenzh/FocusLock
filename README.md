@@ -9,7 +9,7 @@
 [![FocusLock CI](https://github.com/kamenzh/FocusLock/actions/workflows/ci.yml/badge.svg)](https://github.com/kamenzh/FocusLock/actions/workflows/ci.yml)
 [![.NET 9](https://img.shields.io/badge/.NET-9.0-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/download/dotnet/9.0)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)](#prerequisites)
-[![Tests](https://img.shields.io/badge/Tests-304%20Passing-2ea44f)](#1-build-and-run-automated-tests)
+[![Tests](https://img.shields.io/badge/Tests-351%20Passing-2ea44f)](#1-build-and-run-automated-tests)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 [Architecture](docs/ARCHITECTURE.md) · [Deployment Guide](docs/DEPLOYMENT.md) · [API Reference](#api-reference) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
@@ -24,7 +24,7 @@ FocusLock is a hardened, open-source Windows service (`LockService`), Fluent WPF
 
 | Area | Capabilities |
 | :--- | :--- |
-| **🛡️ Safety-First Windows Enforcement** | Local SAM account disable/enable (`NetUserSetInfo` level 1008 with `UF_LOCKOUT` masking), WTS interactive session logoff (`WTSLogoffSession`), configurable pre-logoff `WTSSendMessage` grace warnings (0–600s + immediate override), and strict refusal to touch `BUILTIN\Administrators`, `Backup Operators`, `Account Operators`, `Server Operators`, built-in/system accounts (RID < 1000), recovery admin, service identity, or domain controllers. |
+| **🛡️ Safety-First Windows Enforcement** | Local SAM account disable/enable (`NetUserSetInfo` level 1008 with pre-existing `UF_LOCKOUT` protection), WTS interactive session logoff (`WTSLogoffSession`), configurable pre-logoff `WTSSendMessage` grace warnings (0–600s + immediate override), and strict refusal to touch `BUILTIN\Administrators`, `Backup Operators`, `Account Operators`, `Server Operators`, built-in/system accounts (RID < 1000), recovery admin, service identity, or domain controllers. |
 | **🔐 Zero-Trust Local & LAN Security** | Bidirectional **HMAC-SHA256** request (`X-FocusLock-Signature`) and response (`X-FocusLock-Response-Signature`) signing, persistent SHA-256 nonce replay cache (`nonce-cache.json`, ±60s clock skew), DPAPI secret storage (`CurrentUser` / `LocalMachine`), Admin-only Windows Named Pipe IPC (`\\.\pipe\FocusLockControl`), NTFS directory ACL hardening, Kestrel limits + sliding-window rate limiting (120 req/min), and opt-in **LAN HTTPS + mTLS** (TLS 1.2/1.3). |
 | **⚙️ Composite Policy Engine** | Bidirectional 1-second reconciliation combining **manual locks** (1–720 min) & **lock extensions** (`POST /api/lock/extend`, up to 24h cap), **weekly DST-safe schedules** (up to 28 windows with overnight wrap), and **daily active-session usage quotas** (weekday/weekend limits 5–1,440 min, 14-day history, admin bonus grants 1–360 min). |
 | **🖥️ Modern Fluent WPF Dashboard** | Dark & Light themes, 4 views (**Overview & Control**, **Weekly Schedule**, **Daily Quota & Usage**, **Security Audit Log**), pure-WPF 14-day usage bar chart, **Multi-PC profile switcher** (`LoopbackHttp`, `NamedPipe`, `LanMtls`), live countdown & grace banners, and System Tray support. |
@@ -122,7 +122,7 @@ stateDiagram-v2
 
 ### 1. Build and Run Automated Tests
 
-All **304** automated tests (**264** in `LockService.Tests` + **40** in `LockController.Tests`) use fake account managers and temporary directories — they **never** disable or modify real Windows accounts.
+All **351** automated tests (**286** in `LockService.Tests` + **65** in `LockController.Tests`) use fake account managers and temporary directories — they **never** disable or modify real Windows accounts.
 
 ```powershell
 dotnet restore FocusLock.sln
@@ -248,8 +248,8 @@ FocusLock.sln
 ├── Shared/                   # DTOs, RequestSigning (HMAC v1), DPAPI & CachingSecretStore, FocusLockApiClient & Transports
 ├── LockService/              # ASP.NET Core Windows Service, Kestrel IPC/mTLS, LockManager, Policy Engine, SAM/WTS, Audit, /app PWA
 ├── LockController/           # Fluent WPF Dashboard (Dark/Light, 4 tabs, 14-day chart, Multi-PC profiles, System Tray)
-├── LockService.Tests/        # 264 automated security, enforcement, policy, LAN mTLS, PWA, and persistence tests
-├── LockController.Tests/     # 40 automated ViewModel, profile/settings, and formatting tests
+├── LockService.Tests/        # 286 automated security, enforcement, policy, LAN mTLS, PWA, and persistence tests
+├── LockController.Tests/     # 65 automated ViewModel, profile/settings, transport, and formatting tests
 ├── scripts/                  # Secret provisioning, Windows Service install/uninstall, mTLS PKI, Firewall, Replay test, Recovery
 └── docs/                     # ARCHITECTURE.md & DEPLOYMENT.md
 ```

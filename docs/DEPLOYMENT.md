@@ -39,7 +39,7 @@ dotnet build FocusLock.sln
 dotnet test FocusLock.sln
 ```
 
-Expected result: **304 passed** (264 `LockService.Tests` + 40 `LockController.Tests`), 0 failed, 0 skipped.
+Expected result: **351 passed** (286 `LockService.Tests` + 65 `LockController.Tests`), 0 failed, 0 skipped.
 
 ### Step 2: Provision Local Shared Secrets (DPAPI `CurrentUser`)
 
@@ -215,8 +215,8 @@ Run from an **elevated 64-bit PowerShell**:
 .\scripts\Uninstall-FocusLockService.ps1 -RecoverTarget
 ```
 
-`Uninstall-FocusLockService.ps1` inspects `<StateDirectory>\state.json` before stopping or deleting the service. If `accountDisabledByFocusLock` or `disablePending` is `true` (or if `state.json` is corrupt), it **refuses** to uninstall unless you pass:
-- `-RecoverTarget`: Automatically invokes `scripts/Recover-TargetAccount.ps1` first (verifying the state file was archived before deleting the service).
+`Uninstall-FocusLockService.ps1` resolves the installed service's actual `StateDirectory` from its merged configuration, **stops the service first**, acquires the exclusive `service.lock` lease, and inspects `<StateDirectory>\state.json` under the lease. If `accountDisabledByFocusLock` or `disablePending` is `true` (or if `state.json` is corrupt), it releases the lease, restarts the service if it was running, and **refuses** to uninstall unless you pass:
+- `-RecoverTarget`: Automatically invokes `scripts/Recover-TargetAccount.ps1` (passing `-ServiceName`, resolved config path, and state directory) first and verifies the state file was archived before deleting the service.
 - `-Force`: Overrides the safeguard with a warning (only use if you intend to manually restore the account).
 
 Additional parameters: `-ServiceName` (default `FocusLock`), `-StateDirectory` (default `%ProgramData%\FocusLock`), `-ConfigurationPath` (explicit config override for recovery), and `-RemoveState` (deletes `StateDirectory` and audit logs; preserved by default).
