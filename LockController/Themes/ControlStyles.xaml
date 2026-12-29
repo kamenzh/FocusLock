@@ -366,12 +366,12 @@
     <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
     <Setter Property="FontSize" Value="13.5"/>
     <Setter Property="FontWeight" Value="Medium"/>
-    <Setter Property="Padding" Value="14,12"/>
+    <Setter Property="Padding" Value="10,12"/>
     <Setter Property="Cursor" Value="Hand"/>
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="TabItem">
-          <Grid Margin="0,0,6,0">
+          <Grid Margin="0,0,4,0">
             <Border x:Name="TabBorder"
                     Background="Transparent"
                     BorderBrush="Transparent"

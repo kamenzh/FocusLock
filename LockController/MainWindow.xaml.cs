@@ -13,6 +13,7 @@ public partial class MainWindow : Window
     private MainViewModel? viewModel;
     private TrayIconService? trayIcon;
     private bool allowExit;
+    private bool isSessionEnding;
     private bool isShuttingDown;
     private bool shutdownCompleted;
 
@@ -34,17 +35,20 @@ public partial class MainWindow : Window
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
             {
+                if (isShuttingDown || shutdownCompleted) return;
                 settings = new ControllerSettings();
                 InitializeDashboard(settings);
                 viewModel?.ReportConfigurationError(ex.Message);
                 return;
             }
 
+            if (isShuttingDown || shutdownCompleted) return;
             InitializeDashboard(settings);
             viewModel?.Start();
         }
         catch (Exception ex)
         {
+            if (isShuttingDown || shutdownCompleted) return;
             MessageBox.Show(this, $"Unable to initialize FocusLock Dashboard:\n\n{ex.Message}", "FocusLock Startup Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -94,18 +98,7 @@ public partial class MainWindow : Window
     private void Current_SessionEnding(object? sender, SessionEndingCancelEventArgs e)
     {
         allowExit = true;
-        isShuttingDown = true;
-        shutdownCompleted = true;
-
-        if (viewModel is not null)
-        {
-            viewModel.PropertyChanged -= ViewModel_PropertyChanged;
-            viewModel.Dispose();
-            viewModel = null;
-        }
-
-        trayIcon?.Dispose();
-        trayIcon = null;
+        isSessionEnding = true;
     }
 
     private async void Window_Closing(object? sender, CancelEventArgs e)
@@ -118,6 +111,24 @@ public partial class MainWindow : Window
         }
 
         if (shutdownCompleted) return;
+
+        if (isSessionEnding)
+        {
+            isShuttingDown = true;
+            shutdownCompleted = true;
+
+            if (viewModel is not null)
+            {
+                viewModel.PropertyChanged -= ViewModel_PropertyChanged;
+                viewModel.Dispose();
+                viewModel = null;
+            }
+
+            trayIcon?.Dispose();
+            trayIcon = null;
+            return;
+        }
+
         if (isShuttingDown)
         {
             e.Cancel = true;

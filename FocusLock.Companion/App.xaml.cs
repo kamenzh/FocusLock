@@ -14,6 +14,14 @@ public partial class App : Application
 
         var window = new MainWindow(startMinimized);
         MainWindow = window;
-        window.Show();
+
+        if (startMinimized)
+        {
+            _ = window.InitializeAsync();
+        }
+        else
+        {
+            window.Show();
+        }
     }
 }

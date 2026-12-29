@@ -103,6 +103,7 @@ public sealed class CompanionViewModel : ObservableObject, IAsyncDisposable, IDi
 
     private string? bannerMessage;
     private CompanionBannerSeverity bannerSeverity = CompanionBannerSeverity.None;
+    private bool hasPollWarningBanner;
     private string trayTooltipText = "FocusLock — Connecting…";
     private string lastUpdatedText = "";
 
@@ -656,10 +657,8 @@ public sealed class CompanionViewModel : ObservableObject, IAsyncDisposable, IDi
 
         LastUpdatedText = $"Updated {timeProvider.GetLocalNow():HH:mm:ss}";
 
-        // Clear any stale offline warning banner once reconnected
-        if (BannerSeverity == CompanionBannerSeverity.Warning &&
-            BannerMessage is not null &&
-            BannerMessage.Contains("offline", StringComparison.OrdinalIgnoreCase))
+        // Clear any stale poll/offline warning banner once reconnected
+        if (hasPollWarningBanner)
         {
             ClearBanner();
         }
@@ -724,6 +723,7 @@ public sealed class CompanionViewModel : ObservableObject, IAsyncDisposable, IDi
 
     public void ClearBanner()
     {
+        hasPollWarningBanner = false;
         BannerMessage = null;
         BannerSeverity = CompanionBannerSeverity.None;
     }
@@ -812,6 +812,7 @@ public sealed class CompanionViewModel : ObservableObject, IAsyncDisposable, IDi
             if (!wasGraceWarningActive)
             {
                 wasGraceWarningActive = true;
+                SelectedTabIndex = 0;
                 BringToFrontRequested?.Invoke(this, EventArgs.Empty);
             }
         }
@@ -983,7 +984,7 @@ public sealed class CompanionViewModel : ObservableObject, IAsyncDisposable, IDi
         }
         else
         {
-            SetBanner(ex.Message, CompanionBannerSeverity.Warning);
+            SetBanner(ex.Message, CompanionBannerSeverity.Warning, isPollWarning: true);
         }
     }
 
@@ -997,12 +998,13 @@ public sealed class CompanionViewModel : ObservableObject, IAsyncDisposable, IDi
             HeroTitleText = "FocusLock service offline";
             HeroUsageDetailText = "Waiting for the local FocusLock service to start…";
         }
-        SetBanner(message, CompanionBannerSeverity.Warning);
+        SetBanner(message, CompanionBannerSeverity.Warning, isPollWarning: true);
         TrayTooltipText = "FocusLock — Offline";
     }
 
-    private void SetBanner(string message, CompanionBannerSeverity severity)
+    private void SetBanner(string message, CompanionBannerSeverity severity, bool isPollWarning = false)
     {
+        hasPollWarningBanner = isPollWarning;
         BannerMessage = message;
         BannerSeverity = severity;
     }

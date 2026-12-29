@@ -31,7 +31,7 @@ public sealed class FamilyMemberRowItem
 public sealed class FamilyViewModel : ObservableObject
 {
     public const int DefaultFamilyHttpsPort = 42833;
-    public const int MaxDisplayNameLength = 64;
+    public const int MaxDisplayNameLength = 32;
 
     private readonly Func<IFocusLockClient?> clientProvider;
     private readonly Func<ControllerProfile?> profileProvider;
@@ -107,7 +107,7 @@ public sealed class FamilyViewModel : ObservableObject
             HandleUnexpectedError);
         ReissueInviteCommand = new AsyncRelayCommand(
             p => ReissueInviteAsync(p as FamilyMemberRowItem, cancellationTokenProvider()),
-            p => !IsBusy && p is FamilyMemberRowItem,
+            p => !IsBusy && p is FamilyMemberRowItem { Revoked: false },
             HandleUnexpectedError);
         RevokeMemberCommand = new AsyncRelayCommand(
             p => RevokeMemberAsync(p as FamilyMemberRowItem, cancellationTokenProvider()),
@@ -484,7 +484,7 @@ public sealed class FamilyViewModel : ObservableObject
 
     public async Task ReissueInviteAsync(FamilyMemberRowItem? member, CancellationToken ct = default)
     {
-        if (member is null || string.IsNullOrWhiteSpace(member.Id))
+        if (member is null || string.IsNullOrWhiteSpace(member.Id) || member.Revoked)
             return;
 
         var client = clientProvider();
@@ -645,7 +645,7 @@ public sealed class FamilyViewModel : ObservableObject
         if (remaining <= TimeSpan.Zero)
         {
             IsActiveInviteExpired = true;
-            ActiveInviteCountdownText = "Invite expired — click Re-issue QR to generate a new code";
+            ActiveInviteCountdownText = "Invite expired";
         }
         else
         {

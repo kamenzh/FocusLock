@@ -195,7 +195,7 @@ public sealed class FamilyViewModelTests
         clock.Advance(TimeSpan.FromMinutes(4));
         vm.UpdateCountdownTick();
         Assert.True(vm.Family.IsActiveInviteExpired);
-        Assert.Contains("expired", vm.Family.ActiveInviteCountdownText, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("Invite expired", vm.Family.ActiveInviteCountdownText);
 
         // Dismiss clears active QR card
         vm.Family.DismissInviteCommand.Execute(null);
@@ -445,5 +445,61 @@ public sealed class FamilyViewModelTests
         Assert.Equal("Just now", byName["JustNow"]);
         Assert.Equal("3h ago", byName["HoursAgo"]);
         Assert.Equal("2d ago", byName["DaysAgo"]);
+    }
+
+    [Fact]
+    public async Task ReissueInviteCommand_DisabledForRevokedMemberAndEnabledForActiveMember()
+    {
+        var (vm, client, _, _, _) = CreateSut();
+        var activeMember = new FamilyMemberDto("m-active", "Mom", FamilyRoles.Parent, BaseNow.AddHours(-1), null, Revoked: false, RevokedUtc: null);
+        var revokedMember = new FamilyMemberDto("m-revoked", "Old Phone", FamilyRoles.Locker, BaseNow.AddDays(-2), null, Revoked: true, RevokedUtc: BaseNow.AddDays(-1));
+        client.OnGetFamilyMembers = _ => Task.FromResult(new FamilyMemberListResponse(
+            [activeMember, revokedMember],
+            FamilyPortalEnabled: true,
+            FamilyHttpsPort: 42833,
+            SuggestedHost: "192.168.1.42"));
+
+        await vm.Family.LoadAsync();
+
+        var activeRow = Assert.Single(vm.Family.Members, m => m.Id == "m-active");
+        var revokedRow = Assert.Single(vm.Family.Members, m => m.Id == "m-revoked");
+
+        Assert.True(vm.Family.ReissueInviteCommand.CanExecute(activeRow));
+        Assert.False(vm.Family.ReissueInviteCommand.CanExecute(revokedRow));
+
+        // Calling ReissueInviteAsync directly for a revoked member is a safe no-op
+        await vm.Family.ReissueInviteAsync(revokedRow);
+        Assert.Empty(client.ReissuedFamilyMemberIds);
+        Assert.False(vm.Family.HasActiveInvite);
+    }
+
+    [Fact]
+    public async Task CreateMemberAsync_RejectsDisplayNamesOver32Chars_AndAccepts32Chars()
+    {
+        var (vm, client, _, _, _) = CreateSut();
+        Assert.Equal(32, FamilyViewModel.MaxDisplayNameLength);
+
+        vm.Family.NewMemberName = new string('A', 33);
+        await vm.Family.CreateMemberAsync();
+
+        Assert.Empty(client.CreatedFamilyMembers);
+        Assert.True(vm.Family.IsStatusError);
+        Assert.Contains("32", vm.Family.StatusMessage);
+        Assert.False(vm.Family.HasActiveInvite);
+
+        var maxName = new string('B', 32);
+        client.OnCreateFamilyMember = (name, role, _) => Task.FromResult(new FamilyInviteResponse(
+            new FamilyMemberDto("m-max", name, role, BaseNow, null, false, null),
+            PairingCode: "FL-32CH-AROK",
+            ExpiresUtc: BaseNow.AddMinutes(5),
+            PairPath: "/app?pair=FL-32CH-AROK"));
+
+        vm.Family.NewMemberName = maxName;
+        await vm.Family.CreateMemberAsync();
+
+        Assert.Single(client.CreatedFamilyMembers);
+        Assert.Equal(maxName, client.CreatedFamilyMembers[0].DisplayName);
+        Assert.False(vm.Family.IsStatusError);
+        Assert.True(vm.Family.HasActiveInvite);
     }
 }

@@ -4,7 +4,7 @@
         Title="FocusLock Dashboard"
         Width="900"
         Height="720"
-        MinWidth="740"
+        MinWidth="820"
         MinHeight="600"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource WindowBgBrush}"
@@ -1099,18 +1099,27 @@
 
                 <!-- Pairing Details & Actions -->
                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                  <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                    <TextBlock Text="Scan QR to Pair "
+                  <Grid HorizontalAlignment="Left" Margin="0,0,0,6">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto"/>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0"
+                               Text="Scan QR to Pair "
                                FontSize="16"
                                FontWeight="SemiBold"
                                Foreground="{DynamicResource TextPrimaryBrush}"
                                VerticalAlignment="Center"/>
-                    <TextBlock Text="{Binding Family.ActiveInviteMemberName, Mode=OneWay}"
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding Family.ActiveInviteMemberName, Mode=OneWay}"
+                               ToolTip="{Binding Family.ActiveInviteMemberName, Mode=OneWay}"
                                FontSize="16"
                                FontWeight="Bold"
                                Foreground="{DynamicResource AccentSoftTextBrush}"
+                               TextTrimming="CharacterEllipsis"
                                VerticalAlignment="Center"/>
-                    <Border CornerRadius="10" Padding="9,3" Margin="10,0,0,0" VerticalAlignment="Center">
+                    <Border Grid.Column="2" CornerRadius="10" Padding="9,3" Margin="10,0,0,0" VerticalAlignment="Center">
                       <Border.Style>
                         <Style TargetType="Border">
                           <Setter Property="Background" Value="{DynamicResource InfoBgBrush}"/>
@@ -1140,7 +1149,7 @@
                         </TextBlock.Style>
                       </TextBlock>
                     </Border>
-                  </StackPanel>
+                  </Grid>
 
                   <TextBlock Text="Point an iPhone or Android camera at the QR code, or enter this pairing code in the Phone App."
                              FontSize="12.5"
@@ -1156,25 +1165,31 @@
                           Padding="14,10"
                           Margin="0,0,0,10">
                     <Grid>
+                      <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                      </Grid.RowDefinitions>
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                       </Grid.ColumnDefinitions>
-                      <StackPanel Grid.Column="0">
-                        <TextBlock Text="PAIRING CODE"
-                                   FontSize="10.5"
-                                   FontWeight="SemiBold"
-                                   Foreground="{DynamicResource TextMutedBrush}"/>
-                        <TextBlock Text="{Binding Family.ActivePairingCode, Mode=OneWay}"
-                                   FontFamily="Consolas"
-                                   FontSize="24"
-                                   FontWeight="Bold"
-                                   Foreground="{DynamicResource TextPrimaryBrush}"
-                                   Margin="0,2,0,0"/>
-                      </StackPanel>
+
+                      <TextBlock Grid.Row="0"
+                                 Grid.Column="0"
+                                 Text="PAIRING CODE"
+                                 FontSize="10.5"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource TextMutedBrush}"
+                                 VerticalAlignment="Center"/>
 
                       <!-- Live Expiry Countdown Pill -->
-                      <Border Grid.Column="1" CornerRadius="12" Padding="10,5" VerticalAlignment="Center">
+                      <Border Grid.Row="0"
+                              Grid.Column="1"
+                              CornerRadius="12"
+                              Padding="10,4"
+                              Margin="12,0,0,0"
+                              HorizontalAlignment="Right"
+                              VerticalAlignment="Center">
                         <Border.Style>
                           <Style TargetType="Border">
                             <Setter Property="Background" Value="{DynamicResource InfoBgBrush}"/>
@@ -1186,7 +1201,7 @@
                           </Style>
                         </Border.Style>
                         <TextBlock Text="{Binding Family.ActiveInviteCountdownText, Mode=OneWay}"
-                                   FontSize="12"
+                                   FontSize="11.5"
                                    FontWeight="SemiBold">
                           <TextBlock.Style>
                             <Style TargetType="TextBlock">
@@ -1200,6 +1215,16 @@
                           </TextBlock.Style>
                         </TextBlock>
                       </Border>
+
+                      <TextBlock Grid.Row="1"
+                                 Grid.Column="0"
+                                 Grid.ColumnSpan="2"
+                                 Text="{Binding Family.ActivePairingCode, Mode=OneWay}"
+                                 FontFamily="Consolas"
+                                 FontSize="24"
+                                 FontWeight="Bold"
+                                 Foreground="{DynamicResource TextPrimaryBrush}"
+                                 Margin="0,4,0,0"/>
                     </Grid>
                   </Border>
 
@@ -1248,6 +1273,7 @@
                                Foreground="{DynamicResource TextSecondaryBrush}"
                                Margin="0,0,0,4"/>
                     <TextBox Text="{Binding Family.NewMemberName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                             MaxLength="32"
                              Style="{StaticResource FluentTextBoxStyle}">
                       <TextBox.InputBindings>
                         <KeyBinding Key="Enter" Command="{Binding Family.CreateMemberCommand, Mode=OneWay}"/>

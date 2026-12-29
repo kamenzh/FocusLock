@@ -462,4 +462,74 @@ public sealed class CompanionViewModelTests
         Assert.Equal(TrayService.MaxTooltipLength, sanitized.Length);
         Assert.EndsWith("…", sanitized);
     }
+
+    [Fact]
+    public void GraceWarningTransition_SwitchesSelectedTabFromOneToZeroBeforeBringToFront()
+    {
+        using var vm = new CompanionViewModel(
+            new CompanionSettings(),
+            new FakeApiClient(),
+            new FakeDialogService(),
+            new FakeThemeService());
+
+        vm.SelectedTabIndex = 1;
+        int? tabIndexWhenBroughtToFront = null;
+        vm.BringToFrontRequested += (_, _) => tabIndexWhenBroughtToFront = vm.SelectedTabIndex;
+
+        vm.ApplyDashboard(CreateSampleDashboard(graceWarningActive: true, graceRemainingSeconds: 45));
+
+        Assert.True(vm.GraceWarningActive);
+        Assert.Equal(0, vm.SelectedTabIndex);
+        Assert.Equal(0, tabIndexWhenBroughtToFront);
+    }
+
+    [Fact]
+    public async Task ApplyDashboard_ClearsTimeoutAndTransientPollWarningBannerOnReconnect()
+    {
+        var api = new FakeApiClient
+        {
+            OnGetDashboard = _ => throw new CompanionApiException(
+                CompanionApiFailureKind.Unreachable,
+                "Request timed out waiting for local service.")
+        };
+
+        using var vm = new CompanionViewModel(
+            new CompanionSettings(),
+            api,
+            new FakeDialogService(),
+            new FakeThemeService());
+
+        await vm.RefreshDashboardAsync();
+
+        Assert.False(vm.IsConnected);
+        Assert.True(vm.HasBanner);
+        Assert.Equal(CompanionBannerSeverity.Warning, vm.BannerSeverity);
+        Assert.Equal("Request timed out waiting for local service.", vm.BannerMessage);
+
+        // Subsequent successful dashboard refresh clears the timeout poll warning banner
+        vm.ApplyDashboard(CreateSampleDashboard());
+
+        Assert.True(vm.IsConnected);
+        Assert.False(vm.HasBanner);
+        Assert.Null(vm.BannerMessage);
+        Assert.Equal(CompanionBannerSeverity.None, vm.BannerSeverity);
+
+        // Transient API poll warning (non-offline) is also cleared on next successful ApplyDashboard
+        api.OnGetDashboard = _ => throw new CompanionApiException(
+            CompanionApiFailureKind.Api,
+            "Service temporarily busy (503).",
+            HttpStatusCode.ServiceUnavailable);
+
+        await vm.RefreshDashboardAsync();
+
+        Assert.True(vm.HasBanner);
+        Assert.Equal(CompanionBannerSeverity.Warning, vm.BannerSeverity);
+        Assert.Equal("Service temporarily busy (503).", vm.BannerMessage);
+
+        vm.ApplyDashboard(CreateSampleDashboard());
+
+        Assert.False(vm.HasBanner);
+        Assert.Null(vm.BannerMessage);
+        Assert.Equal(CompanionBannerSeverity.None, vm.BannerSeverity);
+    }
 }
