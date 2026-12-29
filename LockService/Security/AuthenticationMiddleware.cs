@@ -24,8 +24,13 @@ public sealed class AuthenticationMiddleware(RequestDelegate next)
         AuthenticationFailure failure;
         byte[] body;
         string? requestNonce = SingleHeader(request, RequestSigning.NonceHeader);
-        if (request.QueryString.HasValue || rawPath != request.Path.Value || request.ContentLength > RequestSigning.MaxBodyBytes)
+        if (request.QueryString.HasValue ||
+            rawPath != request.Path.Value ||
+            request.ContentLength > RequestSigning.MaxBodyBytes ||
+            !TryGetOptionalSingleHeader(request, RequestSigning.MemberHeader, out var memberId))
+        {
             failure = AuthenticationFailure.Malformed;
+        }
         else
         {
             // Read a bounded buffer before routing/model binding; sign the wire bytes, not reserialized JSON.
@@ -57,15 +62,17 @@ public sealed class AuthenticationMiddleware(RequestDelegate next)
             }
 
             body = buffer.ToArray();
+            AuthenticationResult authResult;
             try
             {
-                failure = await authenticator.AuthenticateAsync(
+                authResult = await authenticator.AuthenticateWithPrincipalAsync(
                     request.Method,
                     rawPath,
                     body,
                     SingleHeader(request, RequestSigning.TimestampHeader),
                     requestNonce,
                     SingleHeader(request, RequestSigning.SignatureHeader),
+                    memberId,
                     context.RequestAborted,
                     durable: !HttpMethods.IsGet(request.Method));
             }
@@ -75,71 +82,113 @@ public sealed class AuthenticationMiddleware(RequestDelegate next)
                 return;
             }
 
-            if (failure == AuthenticationFailure.None)
+            try
             {
-                var originalRequestBody = request.Body;
-                var originalResponseBody = context.Response.Body;
-                using var authenticatedBody = new MemoryStream(body, writable: false);
-                using var bufferedResponse = new BoundedMemoryStream(RequestSigning.MaxResponseBodyBytes);
-                request.Body = authenticatedBody;
-                context.Response.Body = bufferedResponse;
-                try
+                failure = authResult.Failure;
+                if (failure == AuthenticationFailure.None)
                 {
-                    // POST /unlock and GET /status have no body at all; no account selectors are accepted.
-                    if (context.GetEndpoint()?.Metadata.GetMetadata<EmptyBodyEndpoint>() is not null && body.Length != 0)
-                    {
-                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                        await context.Response.WriteAsJsonAsync(new ApiResult(false, "This endpoint requires an empty body."), context.RequestAborted);
-                    }
-                    else
-                    {
-                        await next(context);
-                    }
+                    var principal = authResult.Principal ??
+                        new FocusLockPrincipal(true, null, "Administrator", FamilyRoles.Admin);
+                    context.SetFocusLockPrincipal(principal);
 
-                    var responseBytes = bufferedResponse.ToArray();
-                    byte[] key;
+                    var originalRequestBody = request.Body;
+                    var originalResponseBody = context.Response.Body;
+                    using var authenticatedBody = new MemoryStream(body, writable: false);
+                    using var bufferedResponse = new BoundedMemoryStream(RequestSigning.MaxResponseBodyBytes);
+                    request.Body = authenticatedBody;
+                    context.Response.Body = bufferedResponse;
                     try
                     {
-                        key = await secrets.ReadAsync(context.RequestAborted);
-                    }
-                    catch (SecretUnavailableException)
-                    {
-                        context.Response.Body = originalResponseBody;
-                        if (!context.Response.HasStarted)
+                        var endpoint = context.GetEndpoint();
+                        var requiredRoles = endpoint?.Metadata.GetMetadata<RequiredRolesMetadata>();
+                        if (requiredRoles is not null && !requiredRoles.IsAllowed(principal))
                         {
-                            context.Response.Clear();
-                            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                            await context.Response.WriteAsJsonAsync(new ApiResult(false, "Unable to sign response."), context.RequestAborted);
+                            audit.Record(SecurityEvent.AuthenticationRejected, "Forbidden:" + principal.Role);
+                            logger.LogWarning(
+                                "Protected request forbidden for principal {DisplayName} (Role={Role}, MemberId={MemberId}) on {Method} {Path}",
+                                principal.DisplayName,
+                                principal.Role,
+                                principal.MemberId ?? "<master>",
+                                request.Method,
+                                rawPath);
+                            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                            await context.Response.WriteAsJsonAsync(
+                                new ApiResult(false, $"Role '{principal.Role}' is not permitted to perform this action."),
+                                context.RequestAborted);
                         }
-                        return;
-                    }
+                        // POST /unlock and GET /status have no body at all; no account selectors are accepted.
+                        else if (endpoint?.Metadata.GetMetadata<EmptyBodyEndpoint>() is not null && body.Length != 0)
+                        {
+                            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                            await context.Response.WriteAsJsonAsync(
+                                new ApiResult(false, "This endpoint requires an empty body."),
+                                context.RequestAborted);
+                        }
+                        else
+                        {
+                            await next(context);
+                        }
 
-                    string responseSignature;
-                    try
-                    {
-                        responseSignature = Convert.ToBase64String(
-                            RequestSigning.SignResponse(key, context.Response.StatusCode, requestNonce!, responseBytes));
-                    }
-                    finally { CryptographicOperations.ZeroMemory(key); }
+                        var responseBytes = bufferedResponse.ToArray();
+                        string responseSignature;
+                        if (authResult.SigningKey is { Length: 32 } memberOrMasterKey)
+                        {
+                            responseSignature = Convert.ToBase64String(
+                                RequestSigning.SignResponse(memberOrMasterKey, context.Response.StatusCode, requestNonce!, responseBytes));
+                        }
+                        else
+                        {
+                            byte[] fallbackKey;
+                            try
+                            {
+                                fallbackKey = await secrets.ReadAsync(context.RequestAborted);
+                            }
+                            catch (SecretUnavailableException)
+                            {
+                                context.Response.Body = originalResponseBody;
+                                if (!context.Response.HasStarted)
+                                {
+                                    context.Response.Clear();
+                                    context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                                    await context.Response.WriteAsJsonAsync(new ApiResult(false, "Unable to sign response."), context.RequestAborted);
+                                }
+                                return;
+                            }
 
-                    context.Response.Body = originalResponseBody;
-                    context.Response.Headers[RequestSigning.ResponseSignatureHeader] = responseSignature;
-                    context.Response.ContentLength = responseBytes.Length;
-                    if (responseBytes.Length > 0)
-                    {
-                        await originalResponseBody.WriteAsync(responseBytes, context.RequestAborted);
+                            try
+                            {
+                                responseSignature = Convert.ToBase64String(
+                                    RequestSigning.SignResponse(fallbackKey, context.Response.StatusCode, requestNonce!, responseBytes));
+                            }
+                            finally { CryptographicOperations.ZeroMemory(fallbackKey); }
+                        }
+
+                        context.Response.Body = originalResponseBody;
+                        context.Response.Headers[RequestSigning.ResponseSignatureHeader] = responseSignature;
+                        context.Response.ContentLength = responseBytes.Length;
+                        if (responseBytes.Length > 0)
+                        {
+                            await originalResponseBody.WriteAsync(responseBytes, context.RequestAborted);
+                        }
                     }
+                    catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+                    {
+                        logger.LogDebug("Protected request aborted by client while handling or writing response");
+                    }
+                    finally
+                    {
+                        request.Body = originalRequestBody;
+                        context.Response.Body = originalResponseBody;
+                    }
+                    return;
                 }
-                catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+            }
+            finally
+            {
+                if (authResult.SigningKey is not null)
                 {
-                    logger.LogDebug("Protected request aborted by client while handling or writing response");
+                    CryptographicOperations.ZeroMemory(authResult.SigningKey);
                 }
-                finally
-                {
-                    request.Body = originalRequestBody;
-                    context.Response.Body = originalResponseBody;
-                }
-                return;
             }
         }
         audit.Record(SecurityEvent.AuthenticationRejected, failure.ToString());
@@ -155,6 +204,24 @@ public sealed class AuthenticationMiddleware(RequestDelegate next)
 
     private static string? SingleHeader(HttpRequest request, string name) =>
         request.Headers.TryGetValue(name, out var values) && values.Count == 1 ? values[0] : null;
+
+    private static bool TryGetOptionalSingleHeader(HttpRequest request, string name, out string? value)
+    {
+        if (!request.Headers.TryGetValue(name, out var values))
+        {
+            value = null;
+            return true;
+        }
+
+        if (values.Count != 1 || string.IsNullOrWhiteSpace(values[0]))
+        {
+            value = null;
+            return false;
+        }
+
+        value = values[0];
+        return true;
+    }
 
     private sealed class BoundedMemoryStream(int maxBytes) : MemoryStream
     {

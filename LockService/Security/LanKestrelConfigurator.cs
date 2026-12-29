@@ -188,6 +188,24 @@ public static class LanKestrelConfigurator
             settings.HttpsPort,
             settings.RequireClientCertificate,
             settings.WebAppEnabled);
+
+        if (settings.FamilyPortalEnabled)
+        {
+            options.Listen(listenIp, settings.FamilyHttpsPort, listenOptions =>
+            {
+                listenOptions.UseHttps(httpsOptions =>
+                {
+                    httpsOptions.ServerCertificate = serverCert;
+                    httpsOptions.SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13;
+                    httpsOptions.ClientCertificateMode = ClientCertificateMode.NoCertificate;
+                });
+            });
+
+            logger?.LogInformation(
+                "Configured opt-in Family HTTPS portal endpoint on https://{Address}:{Port} (ClientCertificateMode=NoCertificate; relies on TLS 1.2/1.3 + per-member 256-bit HMAC authentication)",
+                listenIp,
+                settings.FamilyHttpsPort);
+        }
     }
 
     private static List<string> GetNormalizedThumbprints(LanSecuritySettings settings)
