@@ -10,6 +10,7 @@ public static class RequestSigning
     public const string TimestampHeader = "X-FocusLock-Timestamp";
     public const string NonceHeader = "X-FocusLock-Nonce";
     public const string SignatureHeader = "X-FocusLock-Signature";
+    public const string MemberHeader = "X-FocusLock-Member";
     public const string ResponseSignatureHeader = "X-FocusLock-Response-Signature";
     public const int ClockSkewSeconds = 60;
     public const int MaxBodyBytes = 4096;

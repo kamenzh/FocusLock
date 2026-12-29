@@ -28,9 +28,17 @@ public interface IFocusLockClient
     Task<DailyQuotaStatus> SaveQuotaAsync(DailyQuotaConfig config, CancellationToken ct = default);
     Task<DailyQuotaStatus> GrantBonusAsync(int minutes, CancellationToken ct = default);
     Task<AuditLogResponse> GetAuditAsync(CancellationToken ct = default);
+    Task<FamilyMemberListResponse> GetFamilyMembersAsync(CancellationToken ct = default) =>
+        throw new NotSupportedException("Family management is not supported by this client.");
+    Task<FamilyInviteResponse> CreateFamilyMemberAsync(string displayName, string role, CancellationToken ct = default) =>
+        throw new NotSupportedException("Family management is not supported by this client.");
+    Task<FamilyInviteResponse> ReissueFamilyInviteAsync(string memberId, CancellationToken ct = default) =>
+        throw new NotSupportedException("Family management is not supported by this client.");
+    Task<ApiResult> RevokeFamilyMemberAsync(string memberId, CancellationToken ct = default) =>
+        throw new NotSupportedException("Family management is not supported by this client.");
 }
 
-public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Func<DateTimeOffset>? utcNow = null) : IFocusLockClient
+public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Func<DateTimeOffset>? utcNow = null, string? memberId = null) : IFocusLockClient
 {
     private const string ResponseAuthFailureMessage =
         "Server response authentication failed. Verify you are connected to the genuine FocusLock service.";
@@ -77,6 +85,19 @@ public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Fu
     public Task<AuditLogResponse> GetAuditAsync(CancellationToken ct = default) =>
         SendAsync<AuditLogResponse>(HttpMethod.Get, "/api/audit", [], ct);
 
+    public Task<FamilyMemberListResponse> GetFamilyMembersAsync(CancellationToken ct = default) =>
+        SendAsync<FamilyMemberListResponse>(HttpMethod.Get, "/api/family/members", [], ct);
+
+    public Task<FamilyInviteResponse> CreateFamilyMemberAsync(string displayName, string role, CancellationToken ct = default) =>
+        SendAsync<FamilyInviteResponse>(HttpMethod.Post, "/api/family/members",
+            JsonSerializer.SerializeToUtf8Bytes(new CreateFamilyMemberRequest(displayName, role), Json), ct);
+
+    public Task<FamilyInviteResponse> ReissueFamilyInviteAsync(string memberId, CancellationToken ct = default) =>
+        SendAsync<FamilyInviteResponse>(HttpMethod.Post, $"/api/family/members/{Uri.EscapeDataString(memberId)}/invite", [], ct);
+
+    public Task<ApiResult> RevokeFamilyMemberAsync(string memberId, CancellationToken ct = default) =>
+        SendAsync<ApiResult>(HttpMethod.Delete, $"/api/family/members/{Uri.EscapeDataString(memberId)}", [], ct);
+
     private async Task<T> SendAsync<T>(HttpMethod method, string path, byte[] body, CancellationToken ct)
     {
         try
@@ -89,6 +110,8 @@ public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Fu
                 var nonce = RequestSigning.NewNonce();
                 request.Headers.Add(RequestSigning.TimestampHeader, timestamp);
                 request.Headers.Add(RequestSigning.NonceHeader, nonce);
+                if (!string.IsNullOrWhiteSpace(memberId))
+                    request.Headers.Add(RequestSigning.MemberHeader, memberId);
                 request.Headers.Add(RequestSigning.SignatureHeader, Convert.ToBase64String(RequestSigning.Sign(key, method.Method, path, timestamp, nonce, body)));
                 // The exact bytes signed above are the bytes sent; never serialize the object again.
                 if (method == HttpMethod.Post || method == HttpMethod.Put)
