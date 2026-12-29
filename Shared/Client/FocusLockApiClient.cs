@@ -7,6 +7,7 @@ using Shared;
 namespace FocusLock.Client;
 
 public enum ApiFailureKind { Unreachable, Authentication, Api }
+
 public sealed class FocusLockApiException(ApiFailureKind kind, string message, HttpStatusCode? statusCode = null)
     : Exception(message)
 {
@@ -14,7 +15,22 @@ public sealed class FocusLockApiException(ApiFailureKind kind, string message, H
     public HttpStatusCode? StatusCode { get; } = statusCode;
 }
 
-public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Func<DateTimeOffset>? utcNow = null)
+public interface IFocusLockClient
+{
+    Task<LockStatus> GetStatusAsync(CancellationToken ct = default);
+    Task<LockStatus> LockAsync(int minutes, CancellationToken ct = default);
+    Task<LockStatus> LockAsync(int minutes, bool immediate, CancellationToken ct = default);
+    Task<LockStatus> ExtendLockAsync(int additionalMinutes, CancellationToken ct = default);
+    Task<LockStatus> UnlockAsync(CancellationToken ct = default);
+    Task<SchedulePolicyConfig> GetScheduleAsync(CancellationToken ct = default);
+    Task<SchedulePolicyConfig> SaveScheduleAsync(SchedulePolicyConfig config, CancellationToken ct = default);
+    Task<DailyQuotaStatus> GetQuotaAsync(CancellationToken ct = default);
+    Task<DailyQuotaStatus> SaveQuotaAsync(DailyQuotaConfig config, CancellationToken ct = default);
+    Task<DailyQuotaStatus> GrantBonusAsync(int minutes, CancellationToken ct = default);
+    Task<AuditLogResponse> GetAuditAsync(CancellationToken ct = default);
+}
+
+public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Func<DateTimeOffset>? utcNow = null) : IFocusLockClient
 {
     private const string ResponseAuthFailureMessage =
         "Server response authentication failed. Verify you are connected to the genuine FocusLock service.";
@@ -22,12 +38,46 @@ public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Fu
     private readonly Func<DateTimeOffset> now = utcNow ?? (() => DateTimeOffset.UtcNow);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    public Task<LockStatus> GetStatusAsync(CancellationToken ct = default) => SendAsync(HttpMethod.Get, "/api/status", [], ct);
-    public Task<LockStatus> LockAsync(int minutes, CancellationToken ct = default) =>
-        SendAsync(HttpMethod.Post, "/api/lock", JsonSerializer.SerializeToUtf8Bytes(new LockRequest(minutes), Json), ct);
-    public Task<LockStatus> UnlockAsync(CancellationToken ct = default) => SendAsync(HttpMethod.Post, "/api/unlock", [], ct);
+    public Task<LockStatus> GetStatusAsync(CancellationToken ct = default) =>
+        SendAsync<LockStatus>(HttpMethod.Get, "/api/status", [], ct);
 
-    private async Task<LockStatus> SendAsync(HttpMethod method, string path, byte[] body, CancellationToken ct)
+    public Task<LockStatus> LockAsync(int minutes, CancellationToken ct = default) =>
+        SendAsync<LockStatus>(HttpMethod.Post, "/api/lock",
+            JsonSerializer.SerializeToUtf8Bytes(new LockRequest(minutes), Json), ct);
+
+    public Task<LockStatus> LockAsync(int minutes, bool immediate, CancellationToken ct = default) =>
+        SendAsync<LockStatus>(HttpMethod.Post, "/api/lock",
+            JsonSerializer.SerializeToUtf8Bytes(new LockRequest(minutes, immediate), Json), ct);
+
+    public Task<LockStatus> ExtendLockAsync(int additionalMinutes, CancellationToken ct = default) =>
+        SendAsync<LockStatus>(HttpMethod.Post, "/api/lock/extend",
+            JsonSerializer.SerializeToUtf8Bytes(new ExtendLockRequest(additionalMinutes), Json), ct);
+
+    public Task<LockStatus> UnlockAsync(CancellationToken ct = default) =>
+        SendAsync<LockStatus>(HttpMethod.Post, "/api/unlock", [], ct);
+
+    public Task<SchedulePolicyConfig> GetScheduleAsync(CancellationToken ct = default) =>
+        SendAsync<SchedulePolicyConfig>(HttpMethod.Get, "/api/policies/schedule", [], ct);
+
+    public Task<SchedulePolicyConfig> SaveScheduleAsync(SchedulePolicyConfig config, CancellationToken ct = default) =>
+        SendAsync<SchedulePolicyConfig>(HttpMethod.Put, "/api/policies/schedule",
+            JsonSerializer.SerializeToUtf8Bytes(config, Json), ct);
+
+    public Task<DailyQuotaStatus> GetQuotaAsync(CancellationToken ct = default) =>
+        SendAsync<DailyQuotaStatus>(HttpMethod.Get, "/api/policies/quota", [], ct);
+
+    public Task<DailyQuotaStatus> SaveQuotaAsync(DailyQuotaConfig config, CancellationToken ct = default) =>
+        SendAsync<DailyQuotaStatus>(HttpMethod.Put, "/api/policies/quota",
+            JsonSerializer.SerializeToUtf8Bytes(config, Json), ct);
+
+    public Task<DailyQuotaStatus> GrantBonusAsync(int minutes, CancellationToken ct = default) =>
+        SendAsync<DailyQuotaStatus>(HttpMethod.Post, "/api/policies/bonus",
+            JsonSerializer.SerializeToUtf8Bytes(new BonusTimeRequest(minutes), Json), ct);
+
+    public Task<AuditLogResponse> GetAuditAsync(CancellationToken ct = default) =>
+        SendAsync<AuditLogResponse>(HttpMethod.Get, "/api/audit", [], ct);
+
+    private async Task<T> SendAsync<T>(HttpMethod method, string path, byte[] body, CancellationToken ct)
     {
         try
         {
@@ -41,7 +91,7 @@ public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Fu
                 request.Headers.Add(RequestSigning.NonceHeader, nonce);
                 request.Headers.Add(RequestSigning.SignatureHeader, Convert.ToBase64String(RequestSigning.Sign(key, method.Method, path, timestamp, nonce, body)));
                 // The exact bytes signed above are the bytes sent; never serialize the object again.
-                if (method == HttpMethod.Post)
+                if (method == HttpMethod.Post || method == HttpMethod.Put)
                 {
                     request.Content = new ByteArrayContent(body);
                     if (body.Length > 0) request.Content.Headers.ContentType = new("application/json");
@@ -70,8 +120,8 @@ public sealed class FocusLockApiClient(HttpClient http, ISecretStore secrets, Fu
                 if (!IsJsonContentType(response.Content.Headers.ContentType?.MediaType))
                     throw new NotSupportedException("Unsupported response content type.");
 
-                return JsonSerializer.Deserialize<LockStatus>(responseBytes, Json)
-                    ?? throw new FocusLockApiException(ApiFailureKind.Api, "The service returned an empty status response.");
+                return JsonSerializer.Deserialize<T>(responseBytes, Json)
+                    ?? throw new FocusLockApiException(ApiFailureKind.Api, "The service returned an empty response.");
             }
             finally { CryptographicOperations.ZeroMemory(key); }
         }
