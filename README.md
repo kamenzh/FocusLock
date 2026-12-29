@@ -1,369 +1,266 @@
-# FocusLock — Phase 3 development build
+<div align="center">
 
-FocusLock extends the existing .NET 9 `BrotherPCControl.sln`: `LockService`,
-`LockController`, `Shared`, and `LockService.Tests`. Phase 3 adds authenticated
-commands, replay protection, and administrator-controlled early unlock. Existing
-UTC persistence, configured Standard-account enforcement, and administrator
-recovery remain available.
+# 🔒 FocusLock
 
-The service **only listens on `http://127.0.0.1:42831`**. Both applications reject
-other hosts/addresses in this phase. No firewall rules or LAN listeners are added.
-LAN deployment comes after authentication has been tested, with transport security
-and service installation/provisioning addressed in Phase 4.
+**Safety-first timed Windows account restriction & parental control suite for .NET 9**
 
-## Architecture
+*Zero-trust HMAC & mTLS security · Composite Schedules & Daily Quotas · Modern Fluent WPF Dashboard · Embedded Mobile Web PWA · Offline Admin Recovery*
 
-- **Shared** contains public DTOs, canonical HMAC encoding, `ISecretStore`, the
-  Windows DPAPI implementation, and `FocusLockApiClient`. DTOs contain no keys.
-- **LockService** runs the ASP.NET Core API and periodic expiration worker.
-  `IRequestAuthenticator` checks signatures using `IClock` and `INonceStore`,
-  before the endpoint binds the body or changes state. Lock, unlock, startup
-  recovery, and expiration share the existing `LockManager` semaphore.
-- **LockController** signs every protected request, polls asynchronously about
-  once per second, and distinguishes Authentication error, Disconnected, and
-  API error. Commands require confirmation and cannot overlap in the UI.
-- **LockService.Tests** exercises persistence, account safety using fake accounts,
-  cryptography, replay, real in-process HTTP routing, the shared client, DPAPI,
-  auditing, and lock/unlock/expiration races. Tests do not disable real accounts.
+[![FocusLock CI](https://github.com/kamenzh/FocusLock/actions/workflows/ci.yml/badge.svg)](https://github.com/kamenzh/FocusLock/actions/workflows/ci.yml)
+[![.NET 9](https://img.shields.io/badge/.NET-9.0-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/download/dotnet/9.0)
+[![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)](#prerequisites)
+[![Tests](https://img.shields.io/badge/Tests-304%20Passing-2ea44f)](#1-build-and-run-automated-tests)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-`IRestrictionPolicy` evaluates a `RestrictionDecision` independently of HTTP.
-`ManualLockPolicy` implements current timers; `RestrictionKind` reserves manual
-lock, daily allowance, and scheduled restriction. Early unlock checks whether
-another policy would still restrict access after removing the manual timer.
-Daily usage tracking and schedules are not implemented.
+[Architecture](docs/ARCHITECTURE.md) · [Deployment Guide](docs/DEPLOYMENT.md) · [API Reference](#api-reference) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
-## Build and test
+</div>
 
-Use Windows and the .NET 9 SDK/desktop runtime. Close development service and
-controller processes before building their binaries. From the repository root:
+---
 
-```powershell
-dotnet restore BrotherPCControl.sln
-dotnet build BrotherPCControl.sln
-dotnet test BrotherPCControl.sln
+FocusLock is a hardened, open-source Windows service (`LockService`), Fluent WPF desktop console (`LockController`), and self-hosted Mobile Web PWA (`/app`) built on **.NET 9**. It lets a local administrator enforce timed restrictions, weekly schedules, and daily screen-time quotas on a single configured **Standard (non-administrator) local Windows account** — with crash-safe ownership tracking, cryptographic request/response authentication, and a guaranteed offline recovery path.
+
+## ✨ Highlights
+
+| Area | Capabilities |
+| :--- | :--- |
+| **🛡️ Safety-First Windows Enforcement** | Local SAM account disable/enable (`NetUserSetInfo` level 1008 with `UF_LOCKOUT` masking), WTS interactive session logoff (`WTSLogoffSession`), configurable pre-logoff `WTSSendMessage` grace warnings (0–600s + immediate override), and strict refusal to touch `BUILTIN\Administrators`, `Backup Operators`, `Account Operators`, `Server Operators`, built-in/system accounts (RID < 1000), recovery admin, service identity, or domain controllers. |
+| **🔐 Zero-Trust Local & LAN Security** | Bidirectional **HMAC-SHA256** request (`X-FocusLock-Signature`) and response (`X-FocusLock-Response-Signature`) signing, persistent SHA-256 nonce replay cache (`nonce-cache.json`, ±60s clock skew), DPAPI secret storage (`CurrentUser` / `LocalMachine`), Admin-only Windows Named Pipe IPC (`\\.\pipe\FocusLockControl`), NTFS directory ACL hardening, Kestrel limits + sliding-window rate limiting (120 req/min), and opt-in **LAN HTTPS + mTLS** (TLS 1.2/1.3). |
+| **⚙️ Composite Policy Engine** | Bidirectional 1-second reconciliation combining **manual locks** (1–720 min) & **lock extensions** (`POST /api/lock/extend`, up to 24h cap), **weekly DST-safe schedules** (up to 28 windows with overnight wrap), and **daily active-session usage quotas** (weekday/weekend limits 5–1,440 min, 14-day history, admin bonus grants 1–360 min). |
+| **🖥️ Modern Fluent WPF Dashboard** | Dark & Light themes, 4 views (**Overview & Control**, **Weekly Schedule**, **Daily Quota & Usage**, **Security Audit Log**), pure-WPF 14-day usage bar chart, **Multi-PC profile switcher** (`LoopbackHttp`, `NamedPipe`, `LanMtls`), live countdown & grace banners, and System Tray support. |
+| **📱 Embedded Mobile Web PWA** | Served directly by `LockService` at `/app` with installable manifest, service worker (never caches `/api/*`), strict CSP & anti-framing headers, and browser **Web Crypto API** (`SubtleCrypto`) HMAC-SHA256 request signing + response signature verification using ephemeral `sessionStorage` keys. |
+| **📜 Tamper-Evident Audit & Offline Recovery** | Dual SHA-256 **hash-chained JSONL** audit trails (`security-audit.jsonl` + state-only `state-audit.jsonl`) with auth-failure burst throttling (20/s), live chain verification via `GET /api/audit`, and secret-independent offline administrator recovery via `scripts/Recover-TargetAccount.ps1`. |
+
+---
+
+## 🏗️ System Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients["Admin Clients"]
+        WPF["LockController (Fluent WPF) - Multi-PC Profiles, Themes, Tray"]
+        PWA["Mobile Web PWA (/app) - Web Crypto HMAC, sessionStorage"]
+    end
+
+    subgraph Transports["Secured Kestrel Transports"]
+        PIPE["Named Pipe IPC (FocusLockControl - SYSTEM & Admins ACL)"]
+        LOOP["Loopback HTTP (127.0.0.1:42831)"]
+        MTLS["Opt-In LAN HTTPS + mTLS (Port 42832, TLS 1.2/1.3, Private FW)"]
+    end
+
+    subgraph Security["Zero-Trust Pipeline"]
+        RL["Sliding-Window Rate Limiter (120 req/min per IP or Pipe)"]
+        AUTH["AuthenticationMiddleware (HMAC Verify, Replay Check, Response Sign)"]
+        SEC["CachingSecretStore + DPAPI (CurrentUser / LocalMachine)"]
+    end
+
+    subgraph Core["FocusLock Engine (Single Semaphore Gate)"]
+        LM["LockManager & Worker (1s)"]
+        POL["CompositeRestrictionPolicy (ManualLock, Schedule, DailyQuota)"]
+    end
+
+    subgraph OSAndStore["Windows OS & Atomic Persistence"]
+        WIN["WindowsAccountManager + WtsSessionNotifier (SAM & WTS)"]
+        STORE["Atomic JSON Stores (state.json, policies.json, nonce-cache.json, service.lock)"]
+        AUDIT["FileSecurityAudit (SHA-256 Hash-Chained JSONL)"]
+    end
+
+    WPF --> PIPE
+    WPF --> LOOP
+    WPF --> MTLS
+    PWA --> LOOP
+    PWA --> MTLS
+
+    PIPE --> RL
+    LOOP --> RL
+    MTLS --> RL
+    RL --> AUTH
+    AUTH <--> SEC
+    AUTH --> LM
+
+    LM <--> POL
+    LM --> WIN
+    LM <--> STORE
+    LM --> AUDIT
+    AUTH --> AUDIT
 ```
 
-## Generate and protect the shared secret
+### Two-Phase Crash-Safe Enforcement State Machine
 
-Run setup from the separate **local administrator account** that will run the
-service and controller in development. Possession of this key authorizes both
-lock and early unlock; do not provision it to the restricted Standard account.
-HMAC proves possession of the key, not membership of a Windows group.
+FocusLock never mutates a Windows account without first persisting durable intent, and never re-enables an account it cannot prove it disabled.
 
-The exact generation command is:
+```mermaid
+stateDiagram-v2
+    [*] --> Unlocked
 
-```powershell
-.\scripts\Generate-SharedSecret.ps1
+    Unlocked --> GraceWarning : Manual or policy lock with active session (GracePeriodSeconds > 0)
+    GraceWarning --> Unlocked : Early unlock (GraceCancelled) or policy clears
+    GraceWarning --> DisablePending : Grace countdown expires
+
+    Unlocked --> DisablePending : Immediate lock or no active session (Real Enforcement)
+    DisablePending --> Unlocked : Disable fails and target verified still enabled (safe rollback)
+    DisablePending --> AccountDisabledByFocusLock : Disable verified, ownership persisted, WTS sessions logged off
+    DisablePending --> RecoveryRequired : Crash mid-disable or uncertain outcome
+
+    AccountDisabledByFocusLock --> Unlocked : Timer or policy ends or early unlock, target re-enabled and verified
+    AccountDisabledByFocusLock --> RecoveryRequired : SID/username conflict, mode mismatch, or enable verify fails
+
+    RecoveryRequired --> Unlocked : Offline admin runs scripts/Recover-TargetAccount.ps1
 ```
 
-This outputs base64 representing 32 cryptographically random bytes. Prefer the
-following pipeline to generate one key and protect both local copies without
-printing the key or placing its literal value in PowerShell command history:
+> 📖 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete wire format, canonical HMAC signing specification, Named Pipe & NTFS ACL design, DST-safe schedule merging, and hash-chain verification algorithm.
+
+---
+
+## 🚀 Quick Start (5-Minute Local Timer-Only Test)
+
+### Prerequisites
+
+- **Windows 10 / 11** (64-bit)
+- **[.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)** (includes Windows Desktop Runtime for WPF)
+- **64-bit Windows PowerShell 5.1+**
+
+### 1. Build and Run Automated Tests
+
+All **304** automated tests (**264** in `LockService.Tests` + **40** in `LockController.Tests`) use fake account managers and temporary directories — they **never** disable or modify real Windows accounts.
+
+```powershell
+dotnet restore FocusLock.sln
+dotnet build FocusLock.sln
+dotnet test FocusLock.sln
+```
+
+### 2. Provision the Shared Secret (DPAPI)
+
+Generate a cryptographically random 32-byte key and protect both the service and controller copies under your Windows identity without writing plaintext to disk or shell history:
 
 ```powershell
 .\scripts\Generate-SharedSecret.ps1 | .\scripts\Set-SharedSecret.ps1 -For Both
 ```
 
-`Set-SharedSecret.ps1` uses DPAPI **CurrentUser** with application-specific entropy.
-Its dedicated Secrets directory permits its owner, SYSTEM, and Administrators;
-plaintext key files are never written. The service and controller must run under
-the Windows identity that protected their respective copies. Elevating a terminal
-for the same Windows user does not change that identity. A different user cannot
-simply copy and decrypt these DPAPI files.
+This creates DPAPI `CurrentUser`-encrypted files inside an ACL-restricted `%LOCALAPPDATA%\FocusLock\Secrets\` folder (`service.secret.dpapi` and `controller.secret.dpapi`).
 
-Default protected copies:
+### 3. Start `LockService` in Safe Timer-Only Mode
 
-| Application | Configuration | Default path |
-| --- | --- | --- |
-| Service | `Authentication:SecretFile` | `%LOCALAPPDATA%\FocusLock\Secrets\service.secret.dpapi` |
-| Controller | `SecretFile` | `%LOCALAPPDATA%\FocusLock\Secrets\controller.secret.dpapi` |
-
-For an already generated key held in a PowerShell variable, use:
+Run the service against an isolated development state directory with Windows account enforcement disabled:
 
 ```powershell
-$focusLockSecret | .\scripts\Set-SharedSecret.ps1 -For Service
-$focusLockSecret | .\scripts\Set-SharedSecret.ps1 -For Controller
-Remove-Variable focusLockSecret
+dotnet run --project LockService --launch-profile LockService -- --Service:StateDirectory="$env:LOCALAPPDATA\FocusLock-Dev" --AccountEnforcement:Enabled=false --AccountEnforcement:DryRun=true
 ```
 
-These must be copies of the **same** key; generating a new key independently for
-each application will fail authentication. For separate Windows identities,
-securely provision the same key and run each import under its intended identity.
-Do not pass literal keys on command lines, commit them, or put them in appsettings.
-`-SecretDirectory` supports a dedicated alternative folder; configure each
-application's `SecretFile` to match. Do not point it at a general-purpose directory,
-since the script restricts the directory ACL. DPAPI files and secret config files
-are ignored by Git. The repository contains only paths, never a real key.
+### 4. Launch `LockController` & Open the Mobile Web PWA
 
-Missing, unreadable, or mismatched secrets make protected requests fail. The
-controller displays **Authentication error**. Minimal health and existing timer
-expiration/account restoration remain available even if the secret is missing.
-To rotate the key, stop both applications and provision matching fresh copies.
-Keep the state and nonce cache; key rotation must not discard account ownership.
-
-## Configuration and local startup
-
-Service settings are `Service:ListenAddress` (`127.0.0.1`), `Service:Port` (`42831`),
-`Service:StateDirectory` (normally `%ProgramData%\FocusLock`), and the secret path
-above. An ignored `appsettings.Development.json` may override the state directory.
-Controller settings are top-level JSON properties: `TargetHostname` (`127.0.0.1`), `Port`
-(`42831`), and `SecretFile`. Environment variables use double underscores, such as
-`Authentication__SecretFile` and `Service__StateDirectory`.
-
-**The current repository's service configuration enables real enforcement for
-`FocusLockTest`, with recovery administrator `msi`. This existing configuration
-was preserved.** The settings class defaults remain disabled enforcement and
-DryRun. Explicitly select the intended mode before starting the service:
-
-- `Enabled=false`: timer only, without account inspection or mutation for new locks.
-- `Enabled=true`, `DryRun=true`: validate the configured target and report intended
-  disable/signout/enable actions, without performing them.
-- `Enabled=true`, `DryRun=false`: real enforcement, requiring elevation and a
-  safely configured disposable Standard account.
-
-For the first authenticated test, start a **separate timer-only instance** using
-a dedicated state directory. Stop any development instance already using 42831.
-Do not abandon an outstanding real lock: expire, unlock, or recover it first.
-After generating both protected secret copies, run:
-
-```powershell
-dotnet run --project LockService --launch-profile LockService -- --Service:StateDirectory="$env:LOCALAPPDATA\FocusLock-Phase3" --AccountEnforcement:Enabled=false --AccountEnforcement:DryRun=true
-```
-
-From another terminal under the same administrator identity:
+In a second terminal under the same Windows user:
 
 ```powershell
 dotnet run --project LockController
 ```
 
-These commands use the default protected secret paths. Check that the controller
-shows **Connected**, **UNLOCKED**, and **timer only** before testing. Closing the
-controller does not stop the service. Stop the service console using Ctrl+C.
+You can also verify the service, replay protection, and embedded Web PWA directly:
 
-## Exact manual authentication, lock, and unlock checks
-
-1. Run the timer-only service and controller commands above. Open
-   `http://127.0.0.1:42831/api/health`; expect only `{"status":"ok"}`.
-2. An unsigned request must fail:
-   `Invoke-RestMethod http://127.0.0.1:42831/api/status` returns HTTP 401 with
-   `Authentication failed.` It must not expose status or change the timer.
-3. Choose 15, 30, 60, or 120 minutes and check that the custom minutes field follows
-   the preset. Try 0, 721, and non-numeric input; these must not create locks.
-4. Enter 2 minutes, press **LOCK PC**, and cancel. State must remain UNLOCKED.
-   Repeat and confirm: expect LOCKED, a decreasing HH:MM:SS countdown, and a local
-   unlock time. No account changes occur in timer-only mode.
-5. While locked, press **UNLOCK NOW**. The dialog names the configured target
-   (for example `Unlock FocusLockTest now?`) and warns:
-   `This will end the active FocusLock restriction early.` Choose **Cancel**;
-   the deadline and active lock must remain unchanged.
-6. Press **UNLOCK NOW** again and choose **Unlock**. Expect UNLOCKED on success,
-   no active deadline, and the button disabled. No target-user password is needed.
-   Escape and closing the confirmation dialog also cancel.
-7. Create a 2-minute lock, record the unlock time, stop only LockService, and
-   observe Disconnected. Restart the identical service command promptly. Expect
-   Connected with the original deadline, not a reset duration. Early unlock it.
-8. Create a 1-minute lock and let it expire; expect UNLOCKED. Repeat, stop the
-   service, wait past the deadline, then restart: expect UNLOCKED immediately.
-9. To check Authentication error, stop the controller and temporarily configure
-   its `SecretFile` to a nonexistent path. Restart it: expect
-   Authentication error while the public health URL still succeeds. Restore the
-   original path and restart; do not overwrite the service key for this test.
-10. Run the read-only replay check below. Inspect the structured audit log for
-    successful lock/unlock, authentication rejection, replay, and expiration.
+- **Public Health Check**: `http://127.0.0.1:42831/api/health` → `{"status":"ok"}`
+- **Embedded Mobile Web PWA**: `http://127.0.0.1:42831/app` (paste a Base64 secret in the Key modal to sign requests in-browser via Web Crypto)
+- **Replay Protection Check**:
 
 ```powershell
 .\scripts\Test-ReplayProtection.ps1
-Get-Content "$env:LOCALAPPDATA\FocusLock-Phase3\audit\security-audit.jsonl" -Tail 20
 ```
 
-The replay script decrypts the controller copy, signs one GET `/api/status`, and
-sends exactly the same signed request twice. Expect HTTP 200 followed by HTTP 401.
-It performs no lock, unlock, or account changes. Optional `-SecretFile` and `-Port`
-match custom local settings. Automated tests additionally check altered bodies,
-durations, paths, methods, headers, signatures, past/future timestamps, concurrent
-replays, and replay detection after service restart.
+Expect `HTTP 200` on the first signed `GET /api/status` (with `X-FocusLock-Response-Signature`) and `HTTP 401` on the identical replay.
 
-## Disposable-account enforcement and early unlock
+---
 
-Keep a separate administrator session open. Use only a disposable Standard
-account, initially `FocusLockTest`. Do not test your real target account or a
-reboot yet; automatic Windows Service startup belongs to Phase 4. Stopping the
-development service while the account is disabled prevents expiration from
-restoring it until the process runs again or an administrator recovers it.
+## 🏭 Production Windows Service & Secure LAN Deployment
 
-To create a disposable account if it does not already exist, use **64-bit Windows
-PowerShell as Administrator**:
+When you are ready to run FocusLock automatically as a `LocalSystem` Windows Service with real enforcement, Named Pipe IPC, or opt-in LAN mTLS, follow the step-by-step runbook in **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**.
+
+Quick reference commands (run from an **elevated 64-bit PowerShell**):
 
 ```powershell
-$password = Read-Host 'Password for disposable FocusLockTest' -AsSecureString
-New-LocalUser -Name 'FocusLockTest' -Password $password -Description 'Disposable FocusLock test account'
-Add-LocalGroupMember -SID 'S-1-5-32-545' -Member "$env:COMPUTERNAME\FocusLockTest"
-Get-LocalUser -Name FocusLockTest | Select-Object Name, Enabled
+# 1. Publish LockService
+dotnet publish LockService/LockService.csproj -c Release -r win-x64 --self-contained false
+
+# 2. Install as LocalSystem Windows Service (start in DryRun first!)
+.\scripts\Install-FocusLockService.ps1 `
+    -TargetUsername "FocusLockTest" `
+    -RecoveryAdminUsername "YourAdminUser" `
+    -EnableEnforcement `
+    -DryRun:$true `
+    -GracePeriodSeconds 60 `
+    -GenerateSecret
+
+# 3. (Optional) Mint private Root CA + Server/Client mTLS certs for LAN & Mobile PWA
+.\scripts\New-FocusLockLanCerts.ps1
+
+# 4. (Optional) Allow LAN HTTPS strictly on Private networks (LocalSubnet)
+.\scripts\Set-FocusLockFirewall.ps1 -Action Enable -Port 42832 -RemoteAddress LocalSubnet
+
+# 5. Safe uninstall (automatically recovers an active lock before removing service)
+.\scripts\Uninstall-FocusLockService.ps1 -RecoverTarget
 ```
 
-Inspect an existing account before using it. Do not add the target to
-Administrators. Configure `AccountEnforcement` in `LockService/appsettings.json`
-with `Enabled=true`, `TargetUsername="FocusLockTest"`, your separate local
-administrator's name in `RecoveryAdminUsername`, and initially `DryRun=true`.
-Keep configuration/state writable only by trusted administrators/the service
-identity. Do not change target, mode, or state directory during a real lock.
-Prefer configured account names over command-line overrides so recovery reads
-the same configuration. Never commit secrets with these settings.
+---
 
-After finishing the timer-only checks, stop that instance. For DryRun testing,
-start from an elevated terminal under the identity that provisioned the key:
+## 📡 API Reference
 
-```powershell
-dotnet run --project LockService --launch-profile LockService -- --Service:StateDirectory="$env:LOCALAPPDATA\FocusLock-Phase3-Enforcement" --AccountEnforcement:Enabled=true --AccountEnforcement:DryRun=true
-```
+All `/api/*` endpoints except `/api/health` require valid HMAC-SHA256 headers (`X-FocusLock-Timestamp`, `X-FocusLock-Nonce`, `X-FocusLock-Signature`), reject query strings, are rate-limited (120 requests/min sliding window), and return an `X-FocusLock-Response-Signature` header verified by both `FocusLockApiClient` and the `/app` PWA.
 
-Use the controller for a 1-minute lock and an early unlock. Confirm the UI says
-DryRun and FocusLockTest; `Get-LocalUser -Name FocusLockTest` must remain enabled,
-with no signouts. For real testing, finish the timer and stop the process; ensure
-the configured account settings also have `Enabled=true` and `DryRun=false`, then:
+| Method | Path | Auth | Request Body | Response / Behavior |
+| :--- | :--- | :---: | :--- | :--- |
+| `GET` | `/api/health` | Public | Empty | `200 OK` `{ "status": "ok" }` (no sensitive metadata) |
+| `GET` | `/api/status` | HMAC | Empty | `200 OK` `LockStatus` (state, countdown, grace warning, active restrictions, daily quota summary, transport flags) |
+| `POST` | `/api/lock` | HMAC | `{ "durationMinutes": 1..720, "immediate": false }` | `200 OK` `LockStatus`; starts grace countdown (if configured & active session & `!immediate`) or enforces lock immediately |
+| `POST` | `/api/lock/extend` | HMAC | `{ "additionalMinutes": 1..720 }` | `200 OK` `LockStatus`; extends an active manual lock up to 1,440 min (24h) total remaining |
+| `POST` | `/api/unlock` | HMAC | Empty | `200 OK` `LockStatus`; cancels grace warning or ends manual lock early (refuses `409` if schedule/quota still restricts or recovery is required) |
+| `GET` | `/api/policies/schedule` | HMAC | Empty | `200 OK` `SchedulePolicyConfig` (`enabled`, `timeZoneId`, `restrictedWindows`) |
+| `PUT` | `/api/policies/schedule` | HMAC | `SchedulePolicyConfig` (max 28 `HH:mm` windows) | `200 OK` saved `SchedulePolicyConfig`; immediately reconciles enforcement |
+| `GET` | `/api/policies/quota` | HMAC | Empty | `200 OK` `DailyQuotaStatus` (config, today's summary, 14-day `history`) |
+| `PUT` | `/api/policies/quota` | HMAC | `DailyQuotaConfig` (limits 5..1440 min) | `200 OK` `DailyQuotaStatus`; immediately reconciles enforcement |
+| `POST` | `/api/policies/bonus` | HMAC | `{ "minutes": 1..360 }` | `200 OK` `DailyQuotaStatus`; adds bonus allowance for today and unlocks if quota was the only restriction |
+| `GET` | `/api/audit` | HMAC | Empty | `200 OK` `AuditLogResponse` (`chainValid`, `verifiedEntries`, `brokenAtIndex`, up to 100 latest entries) |
+| `GET` | `/app` | Public* | — | Embedded Mobile Web PWA HTML (`Cache-Control: no-store`, strict CSP, `X-Frame-Options: DENY`). Disabled when `Lan:WebAppEnabled=false` |
+| `GET` | `/app/manifest.json` | Public* | — | PWA Web App Manifest (`application/manifest+json`) |
+| `GET` | `/app/sw.js` | Public* | — | PWA Service Worker (caches shell assets only; never intercepts `/api/*`) |
+| `GET` | `/app/icon.svg` | Public* | — | Vector PWA shield icon (`image/svg+xml`) |
 
-```powershell
-dotnet run --project LockService --launch-profile LockService -- --Service:StateDirectory="$env:LOCALAPPDATA\FocusLock-Phase3-Enforcement" --AccountEnforcement:Enabled=true --AccountEnforcement:DryRun=false
-```
+*\*On the opt-in LAN HTTPS endpoint (`:42832`), Kestrel enforces **mutual TLS** (`RequireClientCertificate = true`) at the TLS handshake before serving `/app*` or `/api/*`.*
 
-If testing logout, sign in once to FocusLockTest with only disposable work, then
-switch back to the administrator session. Confirm the controller says real
-enforcement and FocusLockTest. Create a 2-minute lock and accept the warning:
-only that account should become disabled and only its sessions signed out.
-Cancel **UNLOCK NOW** once and check that it remains disabled. Confirm **Unlock**
-on the next attempt, then verify `Get-LocalUser -Name FocusLockTest` reports
-`Enabled=True`, the UI is UNLOCKED, and state no longer records an active lock.
-Create a 1-minute lock and let expiration restore it too. Audit output must show
-AccountDisabled and AccountEnabled in addition to the corresponding command or
-expiration events. Other accounts must remain unchanged.
+**Standard Error Responses:** `401 Unauthorized` (`Authentication failed.` for all auth/replay/skew failures), `400 Bad Request` (validation/JSON errors), `409 Conflict` (enforcement/safety refusal), `429 Too Many Requests` (rate limit), `503 Service Unavailable` (state persistence or signing failure).
 
-For restart persistence, use the same state directory/configuration and promptly
-restart the service during an active lock. The original deadline must remain.
-If restarting after expiration, the verified owned account is restored before
-state is cleared. Do not reboot for this development test.
+---
 
-## Administrator recovery remains available
+## 🛡️ Safety Guarantees & Explicit Non-Goals
 
-Stop the development process with Ctrl+C. From the same separate administrator
-account, in an elevated terminal, run (using the **actual active state directory**):
+FocusLock is intentionally designed so a bug, crash, or misconfiguration can **never** lock an administrator out of their own computer:
 
-```powershell
-.\scripts\Recover-TargetAccount.ps1 -Environment Development -StateDirectory "$env:LOCALAPPDATA\FocusLock-Phase3-Enforcement"
-Get-LocalUser -Name FocusLockTest | Select-Object Name, Enabled
-```
+- **Privileged Accounts Are Off-Limits**: Validates via localized SID resolution (`NetUserGetLocalGroups`, including indirect group membership) and refuses `BUILTIN\Administrators` (`S-1-5-32-544`), `Backup Operators` (`S-1-5-32-551`), `Account Operators` (`S-1-5-32-548`), `Server Operators` (`S-1-5-32-549`), built-in/system accounts (RID < 1000), the configured `RecoveryAdminUsername`, the running service identity, and domain controllers.
+- **No Unowned Account Mutations**: Refuses to lock an account that is already disabled, and refuses to re-enable an account unless `state.json` proves FocusLock disabled it (`AccountDisabledByFocusLock = true`) with a matching username and SID.
+- **Safe Defaults**: Ships with `AccountEnforcement:Enabled = false`, `DryRun = true`, and `Lan:Enabled = false`.
+- **Guaranteed Offline Recovery**: `scripts/Recover-TargetAccount.ps1` runs from an elevated 64-bit PowerShell session without needing HMAC keys, the running service, or network access. It validates the configured Standard account, stops the service, acquires `service.lock`, re-enables only the configured target, verifies it is enabled, and archives `state.json`.
+- **Explicit Non-Goals**: FocusLock **never** executes arbitrary commands or kills arbitrary processes, **never** accepts usernames over HTTP, **never** blocks uninstall, and **never** alters Safe Mode, Windows Recovery Environment (WinRE), BitLocker, UEFI/BIOS, or security software.
 
-The recovery script requires elevation and reads the configured target; it accepts
-no arbitrary username. It refuses administrator/built-in/system accounts, stops
-an installed FocusLock/LockService if present, and requires the development
-process to have released its state-directory lease. It enables only the validated
-configured account, verifies the result, archives state as
-`state.recovered.<UTC timestamp>.json`, and leaves the service stopped for review.
-It does not depend on HMAC or the protected secret.
+---
 
-For normal production-path configuration use `-Environment Production` without a
-state-directory override. If you used a custom directory, supply that exact path.
-The script reads base/environment JSON and environment-variable overrides, not
-another process's command-line account-name overrides. A username/SID mismatch
-requires administrator review and restoring the original configuration. Corrupt
-JSON can be recovered using the validated configured account and archived.
-Never delete active enforced state instead of restoring the account. After tests,
-recover outstanding locks and restore disabled enforcement/DryRun if desired.
-
-## HMAC wire format and replay protection
-
-Protected endpoints: GET `/api/status`, POST `/api/lock`, POST `/api/unlock`.
-Only GET `/api/health` is public, exposing no account, timer, or configuration data.
-Lock accepts only `{ "durationMinutes": 1 }`, with integer durations 1–720.
-Status and unlock require an empty body; unlock never accepts an account identifier.
-Unknown lock properties, including usernames, are rejected. Query strings are
-rejected for protected requests. Clients use the literal paths shown above.
-
-Each request supplies:
-
-- `X-FocusLock-Timestamp`: canonical decimal UTC Unix seconds.
-- `X-FocusLock-Nonce`: 32 random bytes as 64 lowercase hexadecimal characters.
-- `X-FocusLock-Signature`: base64 HMAC-SHA256 of the canonical bytes below.
-
-Canonical encoding is UTF-8 **without BOM**, six lines separated by a single LF
-(`\n`), **without a trailing newline**:
+## 📂 Repository Layout
 
 ```text
-FocusLock-HMAC-SHA256-v1
-HTTP METHOD IN UPPERCASE
-exact request path
-X-FocusLock-Timestamp
-X-FocusLock-Nonce
-lowercase hexadecimal SHA256 of the exact transmitted body bytes
+FocusLock.sln
+├── Shared/                   # DTOs, RequestSigning (HMAC v1), DPAPI & CachingSecretStore, FocusLockApiClient & Transports
+├── LockService/              # ASP.NET Core Windows Service, Kestrel IPC/mTLS, LockManager, Policy Engine, SAM/WTS, Audit, /app PWA
+├── LockController/           # Fluent WPF Dashboard (Dark/Light, 4 tabs, 14-day chart, Multi-PC profiles, System Tray)
+├── LockService.Tests/        # 264 automated security, enforcement, policy, LAN mTLS, PWA, and persistence tests
+├── LockController.Tests/     # 40 automated ViewModel, profile/settings, and formatting tests
+├── scripts/                  # Secret provisioning, Windows Service install/uninstall, mTLS PKI, Firewall, Replay test, Recovery
+└── docs/                     # ARCHITECTURE.md & DEPLOYMENT.md
 ```
 
-The controller serializes the body once, signs those bytes, and sends the same
-bytes. GET/status and POST/unlock sign an empty body. The server independently
-hashes the received body (maximum 4096 bytes), reconstructs the value, and uses
-`CryptographicOperations.FixedTimeEquals` to compare authentication values.
-No raw headers, signature, or secret are logged. All authentication rejection
-responses are HTTP 401 with `Authentication failed.`; server diagnostics contain
-only failure categories. Ordinary input errors are 400, enforcement refusals 409,
-and persistence failures 503 with structured `ApiResult` responses.
+---
 
-Timestamps within +/-60 seconds are accepted, using injected `IClock`. A valid
-signature reserves the nonce atomically before endpoint execution. Nonce digests
-are retained through the last acceptable timestamp second, including future skew
-(up to 121 seconds), and persisted in `nonce-cache.json` before accepting a request.
-Thus restarting the service does not reopen an accepted nonce's validity window.
-A worker prunes expired entries every 15 seconds; capacity is 4096 live entries.
-A full, corrupt, or unavailable cache fails protected requests closed rather than
-dropping unexpired entries. Clients use fresh nonces for every poll and command;
-commands are not automatically retried after an uncertain network result.
+## 📚 Documentation & Links
 
-HMAC authenticates requests; it does not encrypt HTTP or authenticate server
-responses. Loopback restriction remains mandatory. LAN support requires a separate
-transport-security and deployment review, not changing the hostname to a LAN IP.
-
-## Persistence, account safety, and auditing
-
-Timers use absolute UTC timestamps. State is written to a same-directory temp
-file, flushed to disk, then moved over `state.json` with
-`File.Move(temp, state, overwrite: true)` and cleanup in `finally`.
-The state-directory lease prevents concurrent service/recovery writers.
-
-Schema 1 remains timer-only, never implicitly becoming account enforcement.
-Schema 2 records configured username/SID, disable intent, verified ownership,
-simulation, and recovery flags. A real lock saves intent before disabling,
-verifies the result, and saves ownership before session logout. Uncertain ownership
-requires administrator recovery. Startup revalidates an active owned lock;
-expiration and early unlock validate the configured identity and recorded SID,
-enable only a proven owned account, verify enabled state, then clear the timer.
-An already unlocked request is idempotent and does not inspect/enable accounts.
-An account FocusLock did not disable is never enabled by early unlock.
-
-Name/SID conflicts, interrupted disable intent, corrupt state, or unsafe mode
-changes block early unlock and retain recovery information. Existing restrictions
-against administrator/recovery/service/system accounts remain. Session logout
-selects only matching local interactive sessions and rechecks ownership.
-Corrupt state cannot cause account mutations. Timer-only replacement preserves
-its recovery marker, preventing later enforcement from hiding the incident.
-
-Structured JSONL audit output is at `<StateDirectory>\audit\security-audit.jsonl`:
-UTC timestamp, event, and optional non-sensitive reason code. Events include
-LockAccepted, UnlockAccepted, AuthenticationRejected, ReplayRejected,
-AccountDisabled, AccountEnabled, and TimerExpired. Rotation keeps the current file
-and one previous file at approximately 5 MiB each. Audit-write failure logs an
-error without blocking account restoration. Protect this local diagnostic log;
-it is not a tamper-proof external security ledger.
-
-## Remaining Phase 4 work
-
-- Install/run an automatically starting Windows Service with deliberate identity,
-  permissions, recovery/startup behavior, and DPAPI provisioning for that identity.
-- Test reboot/crash behavior using the disposable account and available recovery.
-- Design secure LAN transport, server authentication, key provisioning/rotation,
-  and deployment limits before enabling any remote listener or firewall rule.
-- Implement daily allowance/usage tracking and scheduled policies separately.
-
-No arbitrary commands/processes/usernames, administrator disabling, anti-uninstall,
-Safe Mode/Windows Recovery restrictions, BitLocker/BIOS/UEFI changes, or security
-software tampering are provided. Administrator recovery remains accessible.
-
-## License
-
-[MIT](LICENSE).
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Security model, HMAC request/response wire format, Named Pipe & NTFS ACLs, LAN mTLS, two-phase account ownership, composite policy reconciliation, and hash-chained audit format.
+- **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** — Step-by-step setup for Local Dev, Production Windows Service install/uninstall, Secure LAN mTLS + Firewall, Mobile Web PWA pairing, Multi-PC Controller profiles, and Offline Emergency Recovery.
+- **[SECURITY.md](SECURITY.md)** — Safety philosophy, supported versions, and vulnerability reporting.
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Development workflow, testing rules, and code style guidelines.
+- **[CHANGELOG.md](CHANGELOG.md)** — Full release history for v1.0.0.
+- **[LICENSE](LICENSE)** — MIT License.
