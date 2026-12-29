@@ -228,6 +228,7 @@ public sealed class MainViewModelTests
 
         vm.SelectedProfile = vm.Profiles[1];
 
+        await firstSession.DisposedTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(firstSession.Disposed);
         Assert.Equal(2, factory.CreatedSessions.Count);
         Assert.Equal("Loopback HTTP", vm.TransportBadgeText);
@@ -338,5 +339,270 @@ public sealed class MainViewModelTests
             Assert.NotNull(pipe.Client);
             Assert.Equal("Pipe", pipe.Profile.Name);
         }
+    }
+
+    [Fact]
+    public void DefaultLegacySettings_SelectsExactProfileReferenceInProfilesCollection()
+    {
+        var settings = new ControllerSettings
+        {
+            TargetHostname = "127.0.0.1",
+            Port = 42831,
+            SecretFile = @"C:\Secrets\legacy.dpapi"
+        };
+
+        var (vm, _, factory, _, _, _) = CreateSut(settings);
+
+        Assert.Single(vm.Profiles);
+        Assert.NotNull(vm.SelectedProfile);
+        Assert.Contains(vm.SelectedProfile, vm.Profiles);
+        Assert.Same(vm.Profiles[0], vm.SelectedProfile);
+        Assert.Equal("Local PC", vm.SelectedProfile!.Name);
+        Assert.Single(factory.CreatedSessions);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(61)]
+    public void Startup_InvalidPollIntervalSeconds_SurfacesConfigurationError(int pollInterval)
+    {
+        var settings = new ControllerSettings { PollIntervalSeconds = pollInterval };
+
+        var (vm, _, factory, _, _, _) = CreateSut(settings);
+
+        Assert.Equal(ConnectionState.ConfigError, vm.ConnectionState);
+        Assert.Equal("Config Error", vm.ConnectionBadgeText);
+        Assert.True(vm.HasBanner);
+        Assert.Equal(BannerSeverity.Error, vm.BannerSeverity);
+        Assert.Contains("PollIntervalSeconds", vm.BannerMessage);
+        Assert.Empty(factory.CreatedSessions);
+    }
+
+    [Fact]
+    public async Task ReconnectAfterConnectionLoss_ClearsErrorBannerAndAutoLoadsActiveTab()
+    {
+        var (vm, client, _, _, _, _) = CreateSut();
+        var scheduleLoadCount = 0;
+        client.OnGetSchedule = _ =>
+        {
+            Interlocked.Increment(ref scheduleLoadCount);
+            return Task.FromResult(new SchedulePolicyConfig(true, "UTC", [new ScheduleWindow(DayOfWeek.Monday, "21:30", "07:00")]));
+        };
+
+        // Disconnect first -> red connection-error banner appears and stale fields reset
+        client.OnGetStatus = _ => throw new FocusLockApiException(ApiFailureKind.Unreachable, "Service unreachable.");
+        await vm.RefreshStatusAsync();
+
+        Assert.False(vm.IsConnected);
+        Assert.True(vm.HasBanner);
+        Assert.Equal(BannerSeverity.Error, vm.BannerSeverity);
+
+        // User switches to Weekly Schedule tab while disconnected -> not loaded yet
+        vm.SelectedTabIndex = 1;
+        Assert.False(vm.Schedule.HasLoaded);
+        Assert.Equal(0, Volatile.Read(ref scheduleLoadCount));
+
+        // Service reconnects -> clears connection error banner and auto-loads active tab
+        var scheduleLoadedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnGetSchedule = _ =>
+        {
+            Interlocked.Increment(ref scheduleLoadCount);
+            scheduleLoadedTcs.TrySetResult();
+            return Task.FromResult(new SchedulePolicyConfig(true, "UTC", [new ScheduleWindow(DayOfWeek.Monday, "21:30", "07:00")]));
+        };
+        client.OnGetStatus = _ => Task.FromResult(new LockStatus(false, null, 0, "HOME-PC") { ServiceEnvironment = "Production" });
+
+        await vm.RefreshStatusAsync();
+        await scheduleLoadedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(vm.IsConnected);
+        Assert.False(vm.HasBanner);
+        Assert.True(vm.Schedule.HasLoaded);
+        Assert.Equal(1, Volatile.Read(ref scheduleLoadCount));
+        Assert.Single(vm.Schedule.Windows);
+    }
+
+    [Fact]
+    public async Task SwitchProfile_ClearsStaleFieldsAndIgnoresStaleInFlightResponses()
+    {
+        var clientA = new FakeFocusLockClient();
+        var clientB = new FakeFocusLockClient();
+        var settings = new ControllerSettings
+        {
+            ActiveProfileName = "Profile A",
+            Profiles =
+            [
+                new ControllerProfile { Name = "Profile A", Transport = ControllerSettings.TransportNamedPipe, PipeName = "PipeA", SecretFile = @"C:\a.dpapi" },
+                new ControllerProfile { Name = "Profile B", Transport = ControllerSettings.TransportLoopbackHttp, TargetHostname = "127.0.0.1", Port = 42831, SecretFile = @"C:\b.dpapi" }
+            ]
+        };
+
+        var (vm, _, _, _, _, _) = CreateSut(settings, p => p.Name == "Profile A" ? clientA : clientB);
+
+        // Populate rich Profile A status
+        var lockUntil = BaseNow.AddMinutes(30);
+        clientA.OnGetStatus = _ => Task.FromResult(new LockStatus(true, lockUntil, 1800, "MACHINE-A")
+        {
+            ServiceEnvironment = "Production",
+            EnforcementEnabled = true,
+            DryRun = false,
+            TargetAccountConfigured = true,
+            TargetUsername = "KidA",
+            ConfiguredGraceSeconds = 60,
+            ActiveRestrictions = ["ManualLock"]
+        });
+        await vm.RefreshStatusAsync();
+
+        Assert.Equal("MACHINE-A", vm.MachineName);
+        Assert.Equal("MACHINE-A · Production", vm.EnvironmentSubtitle);
+        Assert.Equal("Enforced: KidA", vm.EnforcementModeBadge);
+        Assert.Single(vm.ActiveRestrictions);
+        Assert.True(vm.ShowSkipGraceOption);
+        Assert.NotEmpty(vm.UnlockTimeText);
+
+        // Start a slow in-flight poll AND slow audit load on Profile A that ignore cancellation
+        var pollStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStalePoll = new TaskCompletionSource<LockStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken capturedProfileAToken = default;
+        clientA.OnGetStatus = ct =>
+        {
+            capturedProfileAToken = ct;
+            pollStarted.TrySetResult();
+            return releaseStalePoll.Task;
+        };
+
+        var auditStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStaleAudit = new TaskCompletionSource<AuditLogResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        clientA.OnGetAudit = _ =>
+        {
+            auditStarted.TrySetResult();
+            return releaseStaleAudit.Task;
+        };
+
+        var stalePollTask = vm.RefreshStatusAsync();
+        var staleAuditTask = vm.Audit.LoadAsync();
+        await Task.WhenAll(pollStarted.Task, auditStarted.Task).WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Also start a second stale poll on Profile A that will fail with an unexpected generic Exception
+        var genericErrorStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseGenericError = new TaskCompletionSource<LockStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        clientA.OnGetStatus = _ =>
+        {
+            genericErrorStarted.TrySetResult();
+            return releaseGenericError.Task;
+        };
+        var staleGenericErrorTask = vm.RefreshStatusAsync();
+        await genericErrorStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Switch to Profile B while Profile A requests are still in-flight
+        vm.SelectedProfile = vm.Profiles[1];
+
+        // Profile A's linked token was canceled and stale UI fields were immediately cleared
+        Assert.True(capturedProfileAToken.IsCancellationRequested);
+        Assert.Equal("", vm.MachineName);
+        Assert.Equal("Awaiting service connection", vm.EnvironmentSubtitle);
+        Assert.Equal("Unknown", vm.EnforcementModeBadge);
+        Assert.Equal("", vm.UnlockTimeText);
+        Assert.Empty(vm.ActiveRestrictions);
+        Assert.False(vm.ShowSkipGraceOption);
+
+        // Load Profile B's real status
+        clientB.OnGetStatus = _ => Task.FromResult(new LockStatus(false, null, 0, "MACHINE-B")
+        {
+            ServiceEnvironment = "Staging",
+            EnforcementEnabled = false
+        });
+        await vm.RefreshStatusAsync();
+        Assert.Equal("MACHINE-B", vm.MachineName);
+        Assert.True(vm.IsConnected);
+
+        // Now complete Profile A's stale responses/errors -> must NOT overwrite Profile B or mark disconnected
+        releaseStalePoll.SetResult(new LockStatus(true, BaseNow.AddMinutes(90), 5400, "STALE-A")
+        {
+            ActiveRestrictions = ["StaleRestriction"]
+        });
+        releaseGenericError.SetException(new InvalidOperationException("Stale Profile A explosion"));
+        releaseStaleAudit.SetException(new FocusLockApiException(ApiFailureKind.Unreachable, "Profile A died"));
+        await Task.WhenAll(stalePollTask, staleGenericErrorTask, staleAuditTask);
+
+        Assert.True(vm.IsConnected);
+        Assert.Equal("MACHINE-B", vm.MachineName);
+        Assert.Equal("MACHINE-B · Staging", vm.EnvironmentSubtitle);
+        Assert.Equal("UNLOCKED", vm.StateText);
+        Assert.Empty(vm.ActiveRestrictions);
+        Assert.False(vm.HasBanner);
+
+        await vm.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task ApplyConnectionLoss_ResetsStaleMachineAndRestrictionFields()
+    {
+        var (vm, client, _, _, _, _) = CreateSut();
+        client.OnGetStatus = _ => Task.FromResult(new LockStatus(true, BaseNow.AddMinutes(20), 1200, "MACHINE-A")
+        {
+            ServiceEnvironment = "Production",
+            EnforcementEnabled = true,
+            TargetAccountConfigured = true,
+            TargetUsername = "KidA",
+            ConfiguredGraceSeconds = 60,
+            ActiveRestrictions = ["ManualLock"]
+        });
+        await vm.RefreshStatusAsync();
+
+        Assert.Equal("MACHINE-A", vm.MachineName);
+        Assert.Single(vm.ActiveRestrictions);
+
+        client.OnGetStatus = _ => throw new FocusLockApiException(ApiFailureKind.Unreachable, "Connection lost.");
+        await vm.RefreshStatusAsync();
+
+        Assert.False(vm.IsConnected);
+        Assert.Equal("", vm.MachineName);
+        Assert.Equal("Awaiting service connection", vm.EnvironmentSubtitle);
+        Assert.Equal("Unknown", vm.EnforcementModeBadge);
+        Assert.Equal("", vm.UnlockTimeText);
+        Assert.Empty(vm.ActiveRestrictions);
+        Assert.False(vm.ShowSkipGraceOption);
+    }
+
+    [Fact]
+    public async Task SwitchProfile_IsBlockedWhileCommandIsSubmitting()
+    {
+        var clientA = new FakeFocusLockClient();
+        var clientB = new FakeFocusLockClient();
+        var settings = new ControllerSettings
+        {
+            ActiveProfileName = "Profile A",
+            Profiles =
+            [
+                new ControllerProfile { Name = "Profile A", Transport = ControllerSettings.TransportNamedPipe, PipeName = "PipeA", SecretFile = @"C:\a.dpapi" },
+                new ControllerProfile { Name = "Profile B", Transport = ControllerSettings.TransportLoopbackHttp, TargetHostname = "127.0.0.1", Port = 42831, SecretFile = @"C:\b.dpapi" }
+            ]
+        };
+
+        var (vm, _, factory, _, _, _) = CreateSut(settings, p => p.Name == "Profile A" ? clientA : clientB);
+        await vm.RefreshStatusAsync();
+
+        var lockRelease = new TaskCompletionSource<LockStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        clientA.OnLock = (_, _, _) => lockRelease.Task;
+
+        vm.CustomMinutesText = "15";
+        var lockTask = vm.LockAsync();
+
+        Assert.True(vm.IsSubmitting);
+        Assert.False(vm.CanSwitchProfile);
+
+        // Attempt to switch profile while submitting -> rejected
+        vm.SelectedProfile = vm.Profiles[1];
+        Assert.Same(vm.Profiles[0], vm.SelectedProfile);
+        Assert.Single(factory.CreatedSessions);
+
+        lockRelease.SetResult(new LockStatus(true, BaseNow.AddMinutes(15), 900, "MACHINE-A"));
+        await lockTask;
+
+        Assert.False(vm.IsSubmitting);
+        Assert.True(vm.CanSwitchProfile);
+        await vm.ShutdownAsync();
     }
 }

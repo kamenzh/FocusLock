@@ -14,10 +14,13 @@ public partial class MainWindow : Window
     private TrayIconService? trayIcon;
     private bool allowExit;
     private bool isShuttingDown;
+    private bool shutdownCompleted;
 
     public MainWindow()
     {
         InitializeComponent();
+        if (Application.Current is not null)
+            Application.Current.SessionEnding += Current_SessionEnding;
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -88,6 +91,23 @@ public partial class MainWindow : Window
         Close();
     }
 
+    private void Current_SessionEnding(object? sender, SessionEndingCancelEventArgs e)
+    {
+        allowExit = true;
+        isShuttingDown = true;
+        shutdownCompleted = true;
+
+        if (viewModel is not null)
+        {
+            viewModel.PropertyChanged -= ViewModel_PropertyChanged;
+            viewModel.Dispose();
+            viewModel = null;
+        }
+
+        trayIcon?.Dispose();
+        trayIcon = null;
+    }
+
     private async void Window_Closing(object? sender, CancelEventArgs e)
     {
         if (!allowExit && viewModel is { MinimizeToTrayOnClose: true })
@@ -97,7 +117,12 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (isShuttingDown) return;
+        if (shutdownCompleted) return;
+        if (isShuttingDown)
+        {
+            e.Cancel = true;
+            return;
+        }
         isShuttingDown = true;
 
         if (viewModel is not null)
@@ -121,9 +146,31 @@ public partial class MainWindow : Window
             {
                 viewModel = null;
                 allowExit = true;
-                _ = Dispatcher.BeginInvoke(Close);
+                shutdownCompleted = true;
+                if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+                    _ = Dispatcher.BeginInvoke(Close);
             }
         }
+        else
+        {
+            shutdownCompleted = true;
+        }
+    }
+
+    private void Window_Closed(object? sender, EventArgs e)
+    {
+        if (Application.Current is not null)
+            Application.Current.SessionEnding -= Current_SessionEnding;
+
+        if (viewModel is not null)
+        {
+            viewModel.PropertyChanged -= ViewModel_PropertyChanged;
+            viewModel.Dispose();
+            viewModel = null;
+        }
+
+        trayIcon?.Dispose();
+        trayIcon = null;
     }
 
     private void DispatchToUi(Action action)

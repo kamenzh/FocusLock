@@ -87,8 +87,10 @@ public sealed class FocusLockClientFactory : IFocusLockClientFactory
 
                     clientCert = X509CertificateLoader.LoadPkcs12FromFile(
                         certPath,
-                        profile.ClientCertificatePassword,
-                        X509KeyStorageFlags.EphemeralKeySet);
+                        string.IsNullOrEmpty(profile.ClientCertificatePassword) ? null : profile.ClientCertificatePassword,
+                        X509KeyStorageFlags.DefaultKeySet);
+                    if (!clientCert.HasPrivateKey)
+                        throw new InvalidOperationException($"Client certificate '{certPath}' must include a private key (.pfx).");
 
                     if (!string.IsNullOrWhiteSpace(profile.TrustedCaPath))
                     {

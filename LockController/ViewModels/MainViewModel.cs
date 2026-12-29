@@ -44,7 +44,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
     private readonly CancellationTokenSource lifetime = new();
     private readonly object sessionGate = new();
+    private readonly List<Task> pendingSessionDisposals = [];
 
+    private CancellationTokenSource profileCts;
     private IFocusLockClientSession? currentSession;
     private Task? pollingTask;
     private Task? countdownTask;
@@ -70,7 +72,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
     private string profileEndpointSummary = "";
     private string machineName = "";
     private string environmentSubtitle = "Awaiting service connection";
-    private string enforcementModeBadge = "Timer Only";
+    private string enforcementModeBadge = "Unknown";
     private string statusDetailMessage = "Waiting for the FocusLock service…";
 
     private string countdownLabel = "Time remaining";
@@ -86,6 +88,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
     private string? bannerMessage;
     private BannerSeverity bannerSeverity = BannerSeverity.None;
+    private bool hasConnectionErrorBanner;
     private string trayTooltipText = "FocusLock — Disconnected";
 
     public MainViewModel(
@@ -110,9 +113,27 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
         this.themeService.ApplyTheme(initialTheme);
         isDarkTheme = initialTheme == AppTheme.Dark;
 
-        Schedule = new ScheduleViewModel(GetActiveClient, () => lifetime.Token, HandleSubViewApiFailure, this.dispatchToUi);
-        Quota = new QuotaViewModel(GetActiveClient, () => lifetime.Token, HandleSubViewApiFailure, () => RefreshStatusAsync(lifetime.Token), this.dispatchToUi);
-        Audit = new AuditViewModel(GetActiveClient, () => lifetime.Token, HandleSubViewApiFailure, this.dispatchToUi);
+        profileCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+
+        Schedule = new ScheduleViewModel(
+            GetActiveClient,
+            GetProfileCancellationToken,
+            HandleSubViewApiFailure,
+            this.dispatchToUi,
+            GetRequestVersion);
+        Quota = new QuotaViewModel(
+            GetActiveClient,
+            GetProfileCancellationToken,
+            HandleSubViewApiFailure,
+            () => RefreshStatusAsync(GetProfileCancellationToken()),
+            this.dispatchToUi,
+            GetRequestVersion);
+        Audit = new AuditViewModel(
+            GetActiveClient,
+            GetProfileCancellationToken,
+            HandleSubViewApiFailure,
+            this.dispatchToUi,
+            GetRequestVersion);
 
         SelectPresetCommand = new RelayCommand(SelectPreset);
         LockCommand = new AsyncRelayCommand(_ => LockAsync(), _ => CanLock, HandleUnexpectedError);
@@ -136,12 +157,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
     public bool HasMultipleProfiles => Profiles.Count > 1;
     public bool HasActiveRestrictions => ActiveRestrictions.Count > 0;
 
+    public bool CanSwitchProfile => !IsSubmitting;
+
     public ControllerProfile? SelectedProfile
     {
         get => selectedProfile;
         set
         {
             if (value is null || ReferenceEquals(selectedProfile, value)) return;
+            if (IsSubmitting)
+            {
+                OnPropertyChanged();
+                return;
+            }
             selectedProfile = value;
             OnPropertyChanged();
             SwitchProfile(value);
@@ -326,7 +354,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
         private set
         {
             if (SetProperty(ref isSubmitting, value))
+            {
+                OnPropertyChanged(nameof(CanSwitchProfile));
                 RaiseCommandStates();
+            }
         }
     }
 
@@ -397,29 +428,49 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
     public async Task RefreshStatusAsync(CancellationToken ct = default)
     {
-        var client = GetActiveClient();
+        var (client, profileToken) = GetActiveClientAndToken();
         if (client is null) return;
 
+        using var linkedCts = ct.CanBeCanceled && ct != profileToken
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct, profileToken)
+            : null;
+        var effectiveCt = linkedCts?.Token ?? profileToken;
         var version = Volatile.Read(ref requestVersion);
         try
         {
-            var status = await client.GetStatusAsync(ct);
+            var status = await client.GetStatusAsync(effectiveCt);
             if (!IsSubmitting && version == Volatile.Read(ref requestVersion))
             {
-                dispatchToUi(() => ApplyStatus(status));
+                dispatchToUi(() =>
+                {
+                    if (!IsSubmitting && version == Volatile.Read(ref requestVersion))
+                        ApplyStatus(status);
+                });
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (effectiveCt.IsCancellationRequested || version != Volatile.Read(ref requestVersion)) { }
+        catch (ObjectDisposedException) when (version != Volatile.Read(ref requestVersion)) { }
         catch (FocusLockApiException ex)
         {
             if (!IsSubmitting && version == Volatile.Read(ref requestVersion))
             {
-                dispatchToUi(() => HandlePollFailure(ex));
+                dispatchToUi(() =>
+                {
+                    if (!IsSubmitting && version == Volatile.Read(ref requestVersion))
+                        HandlePollFailure(ex);
+                });
             }
         }
         catch (Exception ex)
         {
-            dispatchToUi(() => ShowBanner($"Unexpected refresh error: {ex.Message}", BannerSeverity.Error));
+            if (!IsSubmitting && version == Volatile.Read(ref requestVersion))
+            {
+                dispatchToUi(() =>
+                {
+                    if (!IsSubmitting && version == Volatile.Read(ref requestVersion))
+                        ShowBanner($"Unexpected refresh error: {ex.Message}", BannerSeverity.Error);
+                });
+            }
         }
     }
 
@@ -443,7 +494,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
             return Task.CompletedTask;
 
         return TrackCommandAsync(() => ExecuteClientCommandAsync(
-            client => client.LockAsync(minutes, SkipGraceWarning, lifetime.Token),
+            (client, ct) => client.LockAsync(minutes, SkipGraceWarning, ct),
             successMessage: SkipGraceWarning
                 ? $"Immediate lock requested for {TimeFormatting.FormatMinutesCompact(minutes)}."
                 : $"Lock started for {TimeFormatting.FormatMinutesCompact(minutes)}."));
@@ -483,7 +534,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
         }
 
         return TrackCommandAsync(() => ExecuteClientCommandAsync(
-            client => client.ExtendLockAsync(additionalMinutes, lifetime.Token),
+            (client, ct) => client.ExtendLockAsync(additionalMinutes, ct),
             successMessage: $"Extended active lock by +{additionalMinutes} min."));
     }
 
@@ -498,7 +549,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
             return Task.CompletedTask;
 
         return TrackCommandAsync(() => ExecuteClientCommandAsync(
-            client => client.UnlockAsync(lifetime.Token),
+            (client, ct) => client.UnlockAsync(ct),
             successMessage: "FocusLock unlocked."));
     }
 
@@ -549,6 +600,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
     public void ClearBanner()
     {
+        hasConnectionErrorBanner = false;
         BannerMessage = null;
         BannerSeverity = BannerSeverity.None;
     }
@@ -576,7 +628,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
         }
         catch (ObjectDisposedException) { }
 
-        var tasks = new List<Task>(3);
+        var tasks = new List<Task>(4);
         if (pollingTask is not null) tasks.Add(pollingTask);
         if (countdownTask is not null) tasks.Add(countdownTask);
         if (inFlightCommandTask is not null) tasks.Add(inFlightCommandTask);
@@ -595,7 +647,28 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
             }
         }
 
-        DisposeCurrentSession();
+        await Task.Run(() => DisposeCurrentSession(offUiThread: false));
+
+        Task[] pending;
+        lock (sessionGate)
+        {
+            pending = [.. pendingSessionDisposals];
+            pendingSessionDisposals.Clear();
+        }
+
+        if (pending.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch
+            {
+                // Best-effort drain of background session disposals.
+            }
+        }
+
+        DisposeProfileCts();
         lifetime.Dispose();
     }
 
@@ -605,7 +678,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         try { lifetime.Cancel(); } catch (ObjectDisposedException) { }
-        DisposeCurrentSession();
+        DisposeCurrentSession(offUiThread: false);
+        DisposeProfileCts();
         lifetime.Dispose();
     }
 
@@ -613,15 +687,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
     {
         try
         {
+            settings.Validate();
             var effective = settings.GetEffectiveProfiles();
             foreach (var profile in effective)
                 Profiles.Add(profile);
             OnPropertyChanged(nameof(HasMultipleProfiles));
 
-            var active = settings.GetActiveProfile();
+            var active = settings.ResolveActiveProfile(effective);
             selectedProfile = active;
             OnPropertyChanged(nameof(SelectedProfile));
-            ActivateProfileSession(active);
+            ActivateProfileSession(active, disposeOldOffUiThread: false);
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or CryptographicException)
         {
@@ -638,18 +713,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
     private void SwitchProfile(ControllerProfile profile)
     {
         Interlocked.Increment(ref requestVersion);
-        lastStatus = null;
-        targetLockUntilUtc = null;
-        targetGraceUntilUtc = null;
-        ActiveRestrictions.Clear();
-        OnPropertyChanged(nameof(HasActiveRestrictions));
+        RotateProfileCts();
+        ResetStatusFields();
+        SkipGraceWarning = false;
 
         Schedule.Reset();
         Quota.Reset();
         Audit.Reset();
         ClearBanner();
 
-        ActivateProfileSession(profile);
+        ActivateProfileSession(profile, disposeOldOffUiThread: true);
 
         if (Volatile.Read(ref started) != 0 && !lifetime.IsCancellationRequested)
         {
@@ -657,12 +730,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
         }
     }
 
-    private void ActivateProfileSession(ControllerProfile profile)
+    private void ActivateProfileSession(ControllerProfile profile, bool disposeOldOffUiThread)
     {
         TransportBadgeText = profile.TransportDisplayLabel;
         ProfileEndpointSummary = profile.EndpointSummary;
 
-        DisposeCurrentSession();
+        DisposeCurrentSession(disposeOldOffUiThread);
         try
         {
             var session = clientFactory.CreateSession(profile);
@@ -693,7 +766,92 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
         }
     }
 
-    private void DisposeCurrentSession()
+    private void ResetStatusFields()
+    {
+        lastStatus = null;
+        targetLockUntilUtc = null;
+        targetGraceUntilUtc = null;
+        MachineName = "";
+        EnvironmentSubtitle = "Awaiting service connection";
+        EnforcementModeBadge = "Unknown";
+        UnlockTimeText = "";
+        ShowCountdown = false;
+        ShowUnlockTimestamp = false;
+        RemainingText = "00:00:00";
+
+        if (ActiveRestrictions.Count > 0)
+            ActiveRestrictions.Clear();
+        OnPropertyChanged(nameof(HasActiveRestrictions));
+        OnPropertyChanged(nameof(IsLocked));
+        OnPropertyChanged(nameof(IsGraceWarning));
+        OnPropertyChanged(nameof(IsRecoveryRequired));
+        OnPropertyChanged(nameof(ShowLockPanel));
+        OnPropertyChanged(nameof(ShowExtendPanel));
+        OnPropertyChanged(nameof(ShowSkipGraceOption));
+        OnPropertyChanged(nameof(SkipGraceCheckboxLabel));
+    }
+
+    private void RotateProfileCts()
+    {
+        CancellationTokenSource oldCts;
+        lock (sessionGate)
+        {
+            oldCts = profileCts;
+            profileCts = Volatile.Read(ref disposed) == 0
+                ? CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token)
+                : new CancellationTokenSource();
+        }
+
+        try { oldCts.Cancel(); } catch (ObjectDisposedException) { }
+        oldCts.Dispose();
+    }
+
+    private void DisposeProfileCts()
+    {
+        CancellationTokenSource? cts;
+        lock (sessionGate)
+        {
+            cts = profileCts;
+        }
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        try { cts.Dispose(); } catch (ObjectDisposedException) { }
+    }
+
+    private CancellationToken GetProfileCancellationToken()
+    {
+        lock (sessionGate)
+        {
+            try
+            {
+                return profileCts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                return new CancellationToken(canceled: true);
+            }
+        }
+    }
+
+    private int GetRequestVersion() => Volatile.Read(ref requestVersion);
+
+    private (IFocusLockClient? Client, CancellationToken ProfileToken) GetActiveClientAndToken()
+    {
+        lock (sessionGate)
+        {
+            CancellationToken token;
+            try
+            {
+                token = profileCts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                token = new CancellationToken(canceled: true);
+            }
+            return (currentSession?.Client, token);
+        }
+    }
+
+    private void DisposeCurrentSession(bool offUiThread)
     {
         IFocusLockClientSession? old;
         lock (sessionGate)
@@ -701,7 +859,24 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
             old = currentSession;
             currentSession = null;
         }
-        old?.Dispose();
+        if (old is null) return;
+
+        if (offUiThread)
+        {
+            var disposeTask = Task.Run(() =>
+            {
+                try { old.Dispose(); } catch { }
+            });
+            lock (sessionGate)
+            {
+                pendingSessionDisposals.RemoveAll(t => t.IsCompleted);
+                pendingSessionDisposals.Add(disposeTask);
+            }
+        }
+        else
+        {
+            try { old.Dispose(); } catch { }
+        }
     }
 
     private IFocusLockClient? GetActiveClient()
@@ -714,14 +889,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
     private async Task RunPollingLoopAsync(CancellationToken ct)
     {
-        var interval = TimeSpan.FromSeconds(Math.Clamp(settings.PollIntervalSeconds, 2, 10));
+        var interval = TimeSpan.FromSeconds(Math.Clamp(settings.PollIntervalSeconds, 1, 60));
         using var timer = new PeriodicTimer(interval, timeProvider);
         try
         {
             do
             {
                 if (!IsSubmitting)
-                    await RefreshStatusAsync(ct);
+                    await RefreshStatusAsync(GetProfileCancellationToken());
             } while (await timer.WaitForNextTickAsync(ct));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
@@ -747,30 +922,49 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
         return task;
     }
 
-    private async Task ExecuteClientCommandAsync(Func<IFocusLockClient, Task<LockStatus>> command, string successMessage)
+    private async Task ExecuteClientCommandAsync(Func<IFocusLockClient, CancellationToken, Task<LockStatus>> command, string successMessage)
     {
-        var client = GetActiveClient();
+        var (client, profileToken) = GetActiveClientAndToken();
         if (client is null || IsSubmitting) return;
 
         IsSubmitting = true;
-        Interlocked.Increment(ref requestVersion);
+        var version = Interlocked.Increment(ref requestVersion);
         try
         {
-            var result = await command(client);
-            dispatchToUi(() =>
+            var result = await command(client, profileToken);
+            if (version == Volatile.Read(ref requestVersion))
             {
-                ApplyStatus(result);
-                ShowBanner(successMessage, BannerSeverity.Success);
-            });
+                dispatchToUi(() =>
+                {
+                    if (version != Volatile.Read(ref requestVersion)) return;
+                    ApplyStatus(result);
+                    ShowBanner(successMessage, BannerSeverity.Success);
+                });
+            }
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (profileToken.IsCancellationRequested || version != Volatile.Read(ref requestVersion)) { }
+        catch (ObjectDisposedException) when (version != Volatile.Read(ref requestVersion)) { }
         catch (FocusLockApiException ex)
         {
-            dispatchToUi(() => HandleCommandFailure(ex));
+            if (version == Volatile.Read(ref requestVersion))
+            {
+                dispatchToUi(() =>
+                {
+                    if (version == Volatile.Read(ref requestVersion))
+                        HandleCommandFailure(ex);
+                });
+            }
         }
         catch (Exception ex)
         {
-            dispatchToUi(() => ShowBanner($"Unexpected error: {ex.Message}", BannerSeverity.Error));
+            if (version == Volatile.Read(ref requestVersion))
+            {
+                dispatchToUi(() =>
+                {
+                    if (version == Volatile.Read(ref requestVersion))
+                        ShowBanner($"Unexpected error: {ex.Message}", BannerSeverity.Error);
+                });
+            }
         }
         finally
         {
@@ -780,11 +974,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
     private void ApplyStatus(LockStatus status)
     {
+        var wasDisconnected = !IsConnected;
         var now = timeProvider.GetUtcNow();
         lastStatus = status;
 
         ConnectionState = ConnectionState.Connected;
         ConnectionBadgeText = "Connected";
+        if (wasDisconnected && hasConnectionErrorBanner)
+        {
+            ClearBanner();
+        }
         MachineName = status.MachineName;
 
         var envLabel = string.IsNullOrWhiteSpace(status.ServiceEnvironment)
@@ -864,6 +1063,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
         UpdateCountdownTick();
         RaiseCommandStates();
+
+        if (wasDisconnected && !lifetime.IsCancellationRequested)
+        {
+            _ = LoadTabIfNeededSafeAsync(SelectedTabIndex);
+        }
     }
 
     private void HandleCommandFailure(FocusLockApiException ex)
@@ -906,9 +1110,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
     private void ApplyConnectionLoss(FocusLockApiException ex, bool isCommand)
     {
-        lastStatus = null;
-        targetLockUntilUtc = null;
-        targetGraceUntilUtc = null;
+        ResetStatusFields();
 
         if (ex.Kind == ApiFailureKind.Authentication)
         {
@@ -923,21 +1125,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
         DisplayState = LockDisplayState.Unknown;
         StateBadgeText = "UNKNOWN";
-        ShowCountdown = false;
-        ShowUnlockTimestamp = false;
         StatusDetailMessage = ex.Message;
 
         var bannerText = isCommand && ex.Kind == ApiFailureKind.Unreachable
             ? ex.Message + " A submitted command may have completed; polling will verify the current state."
             : ex.Message;
-        ShowBanner(bannerText, BannerSeverity.Error);
+        ShowBanner(bannerText, BannerSeverity.Error, isConnectionError: true);
 
-        OnPropertyChanged(nameof(IsLocked));
-        OnPropertyChanged(nameof(IsGraceWarning));
-        OnPropertyChanged(nameof(IsRecoveryRequired));
-        OnPropertyChanged(nameof(ShowLockPanel));
-        OnPropertyChanged(nameof(ShowExtendPanel));
-        OnPropertyChanged(nameof(ShowSkipGraceOption));
         UpdateTrayTooltip();
         RaiseCommandStates();
     }
@@ -957,7 +1151,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
         else if (parameter is string s && int.TryParse(s, out var parsed)) minutes = parsed;
         else return;
 
-        await Quota.GrantBonusAsync(minutes, lifetime.Token);
+        await Quota.GrantBonusAsync(minutes, GetProfileCancellationToken());
     }
 
     private void OnTabChanged(int tabIndex)
@@ -968,60 +1162,81 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
     private async Task LoadTabIfNeededSafeAsync(int tabIndex)
     {
+        var profileToken = GetProfileCancellationToken();
+        var version = Volatile.Read(ref requestVersion);
         try
         {
             switch (tabIndex)
             {
                 case 1 when !Schedule.HasLoaded:
-                    await Schedule.LoadAsync(lifetime.Token);
+                    await Schedule.LoadAsync(profileToken);
                     break;
                 case 2 when !Quota.HasLoaded:
-                    await Quota.LoadAsync(lifetime.Token);
+                    await Quota.LoadAsync(profileToken);
                     break;
                 case 3 when !Audit.HasLoaded:
-                    await Audit.LoadAsync(lifetime.Token);
+                    await Audit.LoadAsync(profileToken);
                     break;
             }
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (profileToken.IsCancellationRequested || version != Volatile.Read(ref requestVersion)) { }
         catch (Exception ex)
         {
-            dispatchToUi(() => ShowBanner($"Failed to load tab data: {ex.Message}", BannerSeverity.Error));
+            if (version == Volatile.Read(ref requestVersion))
+            {
+                dispatchToUi(() =>
+                {
+                    if (version == Volatile.Read(ref requestVersion))
+                        ShowBanner($"Failed to load tab data: {ex.Message}", BannerSeverity.Error);
+                });
+            }
         }
     }
 
     private async Task RefreshCurrentTabAsync()
     {
-        await RefreshStatusAsync(lifetime.Token);
+        var profileToken = GetProfileCancellationToken();
+        await RefreshStatusAsync(profileToken);
+        if (profileToken.IsCancellationRequested) return;
         switch (SelectedTabIndex)
         {
             case 1:
-                await Schedule.LoadAsync(lifetime.Token);
+                await Schedule.LoadAsync(profileToken);
                 break;
             case 2:
-                await Quota.LoadAsync(lifetime.Token);
+                await Quota.LoadAsync(profileToken);
                 break;
             case 3:
-                await Audit.LoadAsync(lifetime.Token);
+                await Audit.LoadAsync(profileToken);
                 break;
         }
     }
 
     private async Task RefreshCurrentTabSafeAsync()
     {
+        var profileToken = GetProfileCancellationToken();
+        var version = Volatile.Read(ref requestVersion);
         try
         {
             await RefreshCurrentTabAsync();
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (profileToken.IsCancellationRequested || version != Volatile.Read(ref requestVersion)) { }
         catch (Exception ex)
         {
-            dispatchToUi(() => ShowBanner($"Refresh error: {ex.Message}", BannerSeverity.Error));
+            if (version == Volatile.Read(ref requestVersion))
+            {
+                dispatchToUi(() =>
+                {
+                    if (version == Volatile.Read(ref requestVersion))
+                        ShowBanner($"Refresh error: {ex.Message}", BannerSeverity.Error);
+                });
+            }
         }
     }
 
-    private void ShowBanner(string message, BannerSeverity severity)
+    private void ShowBanner(string message, BannerSeverity severity, bool isConnectionError = false)
     {
+        hasConnectionErrorBanner = isConnectionError;
         BannerMessage = message;
         BannerSeverity = severity;
     }

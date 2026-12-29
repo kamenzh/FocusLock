@@ -11,7 +11,8 @@
         Foreground="{DynamicResource TextPrimaryBrush}"
         FontFamily="Segoe UI"
         Loaded="Window_Loaded"
-        Closing="Window_Closing">
+        Closing="Window_Closing"
+        Closed="Window_Closed">
   <Grid>
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
@@ -33,8 +34,12 @@
         </Grid.ColumnDefinitions>
 
         <!-- Brand & Environment -->
-        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-          <Border Width="38" Height="38" CornerRadius="10" Background="{DynamicResource AccentPrimaryBrush}" Margin="0,0,12,0">
+        <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <Border Grid.Column="0" Width="38" Height="38" CornerRadius="10" Background="{DynamicResource AccentPrimaryBrush}" Margin="0,0,12,0">
             <Viewbox Width="20" Height="20">
               <Canvas Width="24" Height="24">
                 <Path Data="M 7,11 V 7 A 5,5 0 0 1 17,7 V 11"
@@ -45,19 +50,25 @@
               </Canvas>
             </Viewbox>
           </Border>
-          <StackPanel VerticalAlignment="Center">
+          <StackPanel Grid.Column="1" VerticalAlignment="Center">
             <TextBlock Text="FocusLock" FontSize="19" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}"/>
-            <TextBlock Text="{Binding EnvironmentSubtitle}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
+            <TextBlock Text="{Binding EnvironmentSubtitle}"
+                       FontSize="12"
+                       Foreground="{DynamicResource TextSecondaryBrush}"
+                       TextTrimming="CharacterEllipsis"
+                       ToolTip="{Binding EnvironmentSubtitle}"/>
           </StackPanel>
-        </StackPanel>
+        </Grid>
 
         <!-- Profile Selector, Transport Badge, Connection Badge, Theme Toggle -->
         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
           <!-- Profile Selector -->
           <ComboBox ItemsSource="{Binding Profiles}"
                     SelectedItem="{Binding SelectedProfile, Mode=TwoWay}"
+                    IsEnabled="{Binding CanSwitchProfile}"
                     DisplayMemberPath="Name"
                     MinWidth="136"
+                    MaxWidth="190"
                     Margin="0,0,10,0"
                     ToolTip="{Binding ProfileEndpointSummary}"
                     Style="{StaticResource FluentComboBoxStyle}"/>
@@ -482,29 +493,31 @@
             <!-- Schedule Header Card -->
             <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,16">
               <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="Auto"/>
-                  <ColumnDefinition Width="*"/>
-                  <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
 
-                <CheckBox Grid.Column="0"
-                          Content="Enable Weekly Schedule Enforcement"
-                          IsChecked="{Binding Schedule.Enabled, Mode=TwoWay}"
-                          FontWeight="SemiBold"
-                          VerticalAlignment="Center"
-                          Style="{StaticResource FluentCheckBoxStyle}"/>
+                <Grid Grid.Row="0" Margin="0,0,0,14">
+                  <CheckBox Content="Enable Weekly Schedule Enforcement"
+                            IsChecked="{Binding Schedule.Enabled, Mode=TwoWay}"
+                            FontWeight="SemiBold"
+                            VerticalAlignment="Center"
+                            Style="{StaticResource FluentCheckBoxStyle}"/>
 
-                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="16,0">
-                  <TextBlock Text="Time zone:" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,8,0"/>
+                  <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button Content="Refresh" Command="{Binding Schedule.RefreshCommand}" Margin="0,0,8,0" Style="{StaticResource SecondaryButtonStyle}"/>
+                    <Button Content="Save Schedule" Command="{Binding Schedule.SaveCommand}" Style="{StaticResource PrimaryButtonStyle}"/>
+                  </StackPanel>
+                </Grid>
+
+                <StackPanel Grid.Row="1">
+                  <TextBlock Text="Time zone ID" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
                   <TextBox Text="{Binding Schedule.TimeZoneId, UpdateSourceTrigger=PropertyChanged}"
-                           Width="200"
+                           MinWidth="240"
+                           MaxWidth="360"
+                           HorizontalAlignment="Left"
                            Style="{StaticResource FluentTextBoxStyle}"/>
-                </StackPanel>
-
-                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                  <Button Content="Refresh" Command="{Binding Schedule.RefreshCommand}" Margin="0,0,8,0" Style="{StaticResource SecondaryButtonStyle}"/>
-                  <Button Content="Save Schedule" Command="{Binding Schedule.SaveCommand}" Style="{StaticResource PrimaryButtonStyle}"/>
                 </StackPanel>
               </Grid>
             </Border>
@@ -809,6 +822,7 @@
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
           </Grid.RowDefinitions>
 
@@ -875,41 +889,34 @@
                     Style="{StaticResource SecondaryButtonStyle}"/>
           </Grid>
 
+          <TextBlock Grid.Row="2"
+                     Text="{Binding Audit.StatusMessage}"
+                     Visibility="{Binding Audit.StatusMessage, Converter={StaticResource StringToVis}}"
+                     Margin="0,0,0,10"
+                     FontSize="12.5"
+                     TextWrapping="Wrap">
+            <TextBlock.Style>
+              <Style TargetType="TextBlock">
+                <Setter Property="Foreground" Value="{DynamicResource SuccessTextBrush}"/>
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Audit.IsStatusError}" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource DangerTextBrush}"/>
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </TextBlock.Style>
+          </TextBlock>
+
           <!-- Audit Entries ListView -->
-          <Border Grid.Row="2" Style="{StaticResource CardBorderStyle}" Padding="0">
+          <Border Grid.Row="3" Style="{StaticResource CardBorderStyle}" Padding="0">
             <ListView ItemsSource="{Binding Audit.FilteredEntries}"
                       Background="Transparent"
                       BorderThickness="0"
                       Foreground="{DynamicResource TextPrimaryBrush}"
-                      ScrollViewer.HorizontalScrollBarVisibility="Auto">
-              <ListView.ItemContainerStyle>
-                <Style TargetType="ListViewItem">
-                  <Setter Property="Background" Value="Transparent"/>
-                  <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtleBrush}"/>
-                  <Setter Property="BorderThickness" Value="0,0,0,1"/>
-                  <Setter Property="Padding" Value="4,7"/>
-                  <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-                  <Style.Triggers>
-                    <Trigger Property="IsMouseOver" Value="True">
-                      <Setter Property="Background" Value="{DynamicResource RowHoverBrush}"/>
-                    </Trigger>
-                  </Style.Triggers>
-                </Style>
-              </ListView.ItemContainerStyle>
+                      ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                      ItemContainerStyle="{StaticResource FluentListViewItemStyle}">
               <ListView.View>
-                <GridView>
-                  <GridView.ColumnHeaderContainerStyle>
-                    <Style TargetType="GridViewColumnHeader">
-                      <Setter Property="Background" Value="{DynamicResource CardAltBgBrush}"/>
-                      <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
-                      <Setter Property="FontWeight" Value="SemiBold"/>
-                      <Setter Property="FontSize" Value="12"/>
-                      <Setter Property="Padding" Value="10,9"/>
-                      <Setter Property="HorizontalContentAlignment" Value="Left"/>
-                      <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtleBrush}"/>
-                      <Setter Property="BorderThickness" Value="0,0,0,1"/>
-                    </Style>
-                  </GridView.ColumnHeaderContainerStyle>
+                <GridView ColumnHeaderContainerStyle="{StaticResource FluentGridViewColumnHeaderStyle}">
 
                   <GridViewColumn Header="Local Time" Width="155">
                     <GridViewColumn.CellTemplate>

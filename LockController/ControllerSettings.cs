@@ -236,13 +236,18 @@ public sealed class ControllerSettings
         return [legacy];
     }
 
-    public ControllerProfile GetActiveProfile()
-    {
-        var profiles = GetEffectiveProfiles();
-        if (string.IsNullOrWhiteSpace(ActiveProfileName))
-            return profiles[0];
+    public ControllerProfile GetActiveProfile() => ResolveActiveProfile(GetEffectiveProfiles());
 
-        var match = profiles.FirstOrDefault(p => string.Equals(p.Name, ActiveProfileName, StringComparison.OrdinalIgnoreCase));
+    public ControllerProfile ResolveActiveProfile(IReadOnlyList<ControllerProfile> effectiveProfiles)
+    {
+        ArgumentNullException.ThrowIfNull(effectiveProfiles);
+        if (effectiveProfiles.Count == 0)
+            throw new InvalidOperationException("No controller profiles are available.");
+
+        if (string.IsNullOrWhiteSpace(ActiveProfileName))
+            return effectiveProfiles[0];
+
+        var match = effectiveProfiles.FirstOrDefault(p => string.Equals(p.Name, ActiveProfileName, StringComparison.OrdinalIgnoreCase));
         if (match is null)
             throw new InvalidOperationException($"ActiveProfileName '{ActiveProfileName}' does not match any configured profile.");
         return match;
