@@ -14,6 +14,7 @@ public interface IAccountManager
     void DisableTarget(string expectedSid);
     void EnableTarget(string expectedSid);
     void LogOffTargetSession(int sessionId, string expectedSid);
+    void SendSessionWarning(int sessionId, string expectedSid, string title, string message, int timeoutSeconds) { }
 }
 
 public sealed class EnforcementException(string message, Exception? inner = null) : Exception(message, inner);
@@ -26,6 +27,7 @@ internal sealed class UnsupportedAccountManager : IAccountManager
     public void DisableTarget(string expectedSid) => throw Error();
     public void EnableTarget(string expectedSid) => throw Error();
     public void LogOffTargetSession(int sessionId, string expectedSid) => throw Error();
+    public void SendSessionWarning(int sessionId, string expectedSid, string title, string message, int timeoutSeconds) => throw Error();
 }
 
 public static class AccountSafety
