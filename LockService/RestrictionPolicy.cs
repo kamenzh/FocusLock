@@ -169,6 +169,80 @@ public static class SchedulePolicyEvaluator
         return new(false, null, null);
     }
 
+    public static (DateTimeOffset? StartUtc, string? Label) GetNextRestrictedWindow(
+        SchedulePolicyConfig? config,
+        DateTimeOffset utcNow)
+    {
+        if (config is null || !config.Enabled || config.RestrictedWindows is null || config.RestrictedWindows.Count == 0)
+            return (null, null);
+
+        var parsedWindows = new List<(DayOfWeek Day, TimeOnly Start, TimeOnly End)>(config.RestrictedWindows.Count);
+        foreach (var window in config.RestrictedWindows)
+        {
+            if (window is null || !Enum.IsDefined(window.Day)) continue;
+            if (window.StartTime is null || window.StartTime.Length != 5 ||
+                !TimeOnly.TryParseExact(window.StartTime, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var start))
+                continue;
+            if (window.EndTime is null || window.EndTime.Length != 5 ||
+                !TimeOnly.TryParseExact(window.EndTime, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var end))
+                continue;
+            if (start == end) continue;
+            parsedWindows.Add((window.Day, start, end));
+        }
+
+        if (parsedWindows.Count == 0)
+            return (null, null);
+
+        if (Evaluate(config, utcNow).Restricted)
+            return (null, null);
+
+        var tz = ResolveTimeZoneOrLocal(config.TimeZoneId);
+        var localNow = TimeZoneInfo.ConvertTime(utcNow, tz);
+        var today = DateOnly.FromDateTime(localNow.DateTime);
+
+        DateTimeOffset? bestStartUtc = null;
+        DateTimeOffset bestEndUtc = default;
+        DateOnly bestDate = default;
+        TimeOnly bestStart = default;
+        TimeOnly bestEnd = default;
+
+        for (var dayOffset = 0; dayOffset <= 7; dayOffset++)
+        {
+            var date = today.AddDays(dayOffset);
+            var dow = date.DayOfWeek;
+            foreach (var (day, start, end) in parsedWindows)
+            {
+                if (day != dow) continue;
+                var localStart = date.ToDateTime(start);
+                var localEnd = end > start ? date.ToDateTime(end) : date.AddDays(1).ToDateTime(end);
+                var startUtc = LocalToUtc(localStart, tz, preferEarlier: true);
+                var endUtc = LocalToUtc(localEnd, tz, preferEarlier: false);
+                if (endUtc <= startUtc || startUtc <= utcNow)
+                    continue;
+
+                if (bestStartUtc is null ||
+                    startUtc < bestStartUtc.Value ||
+                    (startUtc == bestStartUtc.Value && endUtc > bestEndUtc))
+                {
+                    bestStartUtc = startUtc;
+                    bestEndUtc = endUtc;
+                    bestDate = date;
+                    bestStart = start;
+                    bestEnd = end;
+                }
+            }
+        }
+
+        if (bestStartUtc is null)
+            return (null, null);
+
+        var dayPrefix = bestDate == today
+            ? "Today"
+            : bestDate.ToString("ddd", CultureInfo.InvariantCulture);
+        var label = $"{dayPrefix} {bestStart.ToString("HH:mm", CultureInfo.InvariantCulture)}\u2013{bestEnd.ToString("HH:mm", CultureInfo.InvariantCulture)}";
+        return (bestStartUtc, label);
+    }
+
     private static bool IsFullWeekCovered(List<(DayOfWeek Day, TimeOnly Start, TimeOnly End)> parsedWindows)
     {
         const int minutesPerDay = 1440;

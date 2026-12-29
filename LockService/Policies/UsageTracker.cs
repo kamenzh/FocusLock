@@ -22,6 +22,8 @@ public sealed class UsageTracker : IDisposable
     private SchedulePolicyConfig schedule = SchedulePolicyConfig.Default;
     private DailyQuotaConfig quota = DailyQuotaConfig.Default;
     private Dictionary<string, StoredDailyUsage> usageByDate = new(StringComparer.Ordinal);
+    private int selfLockCount;
+    private int totalSelfLockMinutes;
     private double fractionalSeconds;
     private int secondsSincePersist;
     private string? lastRecordedDateKey;
@@ -62,6 +64,8 @@ public sealed class UsageTracker : IDisposable
                 schedule = NormalizeSchedule(doc.Schedule);
                 quota = NormalizeQuota(doc.DailyQuota);
                 usageByDate = JsonPolicyStore.SanitizeUsage(doc.DailyUsage);
+                selfLockCount = Math.Max(0, doc.SelfLockCount);
+                totalSelfLockMinutes = Math.Max(0, doc.TotalSelfLockMinutes);
                 fractionalSeconds = 0;
                 secondsSincePersist = 0;
                 dirty = false;
@@ -116,24 +120,133 @@ public sealed class UsageTracker : IDisposable
             var tz = SchedulePolicyEvaluator.ResolveTimeZoneOrLocal(quota.TimeZoneId);
             var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(utcNow, tz).DateTime);
             var summary = BuildSummaryUnlocked(today);
-            var history = new List<DailyUsageDay>(HistoryDays);
-            var startDate = today.AddDays(-(HistoryDays - 1));
-            for (var i = 0; i < HistoryDays; i++)
+            var history = BuildHistoryUnlocked(today);
+            return new DailyQuotaStatus(quota, summary, history);
+        }
+    }
+
+    public async Task RecordSelfLockAsync(int durationMinutes, CancellationToken ct = default)
+    {
+        if (durationMinutes < 1)
+            throw new ArgumentOutOfRangeException(nameof(durationMinutes), "Self-lock duration must be at least 1 minute.");
+
+        await persistGate.WaitAsync(ct);
+        try
+        {
+            PolicyDocument candidate;
+            int nextCount;
+            int nextTotalMinutes;
+            long capturedVersion;
+            lock (gate)
             {
-                var date = startDate.AddDays(i);
-                var key = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                var limit = GetLimitMinutesForDate(date, quota);
-                if (usageByDate.TryGetValue(key, out var stored))
+                nextCount = selfLockCount < int.MaxValue ? selfLockCount + 1 : int.MaxValue;
+                nextTotalMinutes = (int)Math.Min(int.MaxValue, (long)totalSelfLockMinutes + durationMinutes);
+                capturedVersion = usageVersion;
+                candidate = new PolicyDocument(
+                    1,
+                    schedule with { RestrictedWindows = [.. schedule.RestrictedWindows] },
+                    quota,
+                    new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal))
                 {
-                    history.Add(new DailyUsageDay(key, stored.UsedSeconds / 60, limit, stored.BonusMinutes));
+                    SelfLockCount = nextCount,
+                    TotalSelfLockMinutes = nextTotalMinutes
+                };
+            }
+
+            await store.SaveAsync(candidate, ct);
+
+            lock (gate)
+            {
+                selfLockCount = nextCount;
+                totalSelfLockMinutes = nextTotalMinutes;
+                initialized = true;
+                if (usageVersion == capturedVersion)
+                {
+                    dirty = false;
+                    secondsSincePersist = 0;
                 }
                 else
                 {
-                    history.Add(new DailyUsageDay(key, 0, limit, 0));
+                    dirty = true;
                 }
             }
-            return new DailyQuotaStatus(quota, summary, history);
         }
+        finally { persistGate.Release(); }
+    }
+
+    public TargetStatsDto GetTargetStats(DateTimeOffset utcNow)
+    {
+        lock (gate)
+        {
+            var tz = SchedulePolicyEvaluator.ResolveTimeZoneOrLocal(quota.TimeZoneId);
+            var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(utcNow, tz).DateTime);
+            var summary = BuildSummaryUnlocked(today);
+            var history = BuildHistoryUnlocked(today);
+
+            var usedMinutesToday = summary.UsedSecondsToday / 60;
+            var remainingMinutesToday = (int)Math.Ceiling(summary.RemainingSecondsToday / 60.0);
+            var totalAllowedSeconds = (long)(summary.LimitMinutesToday + summary.BonusMinutesToday) * 60L;
+            var usagePercentageToday = totalAllowedSeconds > 0
+                ? Math.Round(Math.Clamp((double)summary.UsedSecondsToday / totalAllowedSeconds * 100.0, 0.0, 100.0), 1)
+                : (summary.UsedSecondsToday > 0 ? 100.0 : 0.0);
+
+            var sevenDayCount = Math.Min(7, history.Count);
+            var sevenDayTotalMinutes = 0;
+            for (var i = history.Count - sevenDayCount; i < history.Count; i++)
+            {
+                sevenDayTotalMinutes += history[i].UsedMinutes;
+            }
+            var sevenDayAverageMinutes = sevenDayCount > 0
+                ? (int)Math.Round(sevenDayTotalMinutes / (double)sevenDayCount, MidpointRounding.AwayFromZero)
+                : 0;
+
+            var streak = 0;
+            if (quota.Enabled && history.Count > 0)
+            {
+                for (var i = history.Count - 1; i >= 0; i--)
+                {
+                    var day = history[i];
+                    if (day.UsedMinutes <= day.LimitMinutes + day.BonusMinutes)
+                        streak++;
+                    else
+                        break;
+                }
+            }
+
+            return new TargetStatsDto(
+                usedMinutesToday,
+                remainingMinutesToday,
+                summary.LimitMinutesToday,
+                summary.BonusMinutesToday,
+                usagePercentageToday,
+                sevenDayTotalMinutes,
+                sevenDayAverageMinutes,
+                streak,
+                selfLockCount,
+                totalSelfLockMinutes,
+                history);
+        }
+    }
+
+    private List<DailyUsageDay> BuildHistoryUnlocked(DateOnly today)
+    {
+        var history = new List<DailyUsageDay>(HistoryDays);
+        var startDate = today.AddDays(-(HistoryDays - 1));
+        for (var i = 0; i < HistoryDays; i++)
+        {
+            var date = startDate.AddDays(i);
+            var key = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var limit = GetLimitMinutesForDate(date, quota);
+            if (usageByDate.TryGetValue(key, out var stored))
+            {
+                history.Add(new DailyUsageDay(key, stored.UsedSeconds / 60, limit, stored.BonusMinutes));
+            }
+            else
+            {
+                history.Add(new DailyUsageDay(key, 0, limit, 0));
+            }
+        }
+        return history;
     }
 
     public async Task<SchedulePolicyConfig> UpdateScheduleAsync(SchedulePolicyConfig config, CancellationToken cancellationToken = default)
@@ -152,7 +265,11 @@ public sealed class UsageTracker : IDisposable
                     1,
                     normalized with { RestrictedWindows = [.. normalized.RestrictedWindows] },
                     quota,
-                    new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal));
+                    new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal))
+                {
+                    SelfLockCount = selfLockCount,
+                    TotalSelfLockMinutes = totalSelfLockMinutes
+                };
             }
 
             await store.SaveAsync(candidate, cancellationToken);
@@ -187,7 +304,11 @@ public sealed class UsageTracker : IDisposable
                     1,
                     schedule with { RestrictedWindows = [.. schedule.RestrictedWindows] },
                     config,
-                    new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal));
+                    new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal))
+                {
+                    SelfLockCount = selfLockCount,
+                    TotalSelfLockMinutes = totalSelfLockMinutes
+                };
             }
 
             await store.SaveAsync(candidate, cancellationToken);
@@ -233,7 +354,11 @@ public sealed class UsageTracker : IDisposable
                     1,
                     schedule with { RestrictedWindows = [.. schedule.RestrictedWindows] },
                     quota,
-                    candidateUsage);
+                    candidateUsage)
+                {
+                    SelfLockCount = selfLockCount,
+                    TotalSelfLockMinutes = totalSelfLockMinutes
+                };
             }
 
             await store.SaveAsync(candidate, cancellationToken);
@@ -425,7 +550,11 @@ public sealed class UsageTracker : IDisposable
                     1,
                     schedule with { RestrictedWindows = [.. schedule.RestrictedWindows] },
                     quota,
-                    new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal));
+                    new Dictionary<string, StoredDailyUsage>(usageByDate, StringComparer.Ordinal))
+                {
+                    SelfLockCount = selfLockCount,
+                    TotalSelfLockMinutes = totalSelfLockMinutes
+                };
             }
             await store.SaveAsync(snapshot, cancellationToken);
             lock (gate)

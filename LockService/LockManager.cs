@@ -682,6 +682,187 @@ public sealed class LockManager : IDisposable
         finally { gate.Release(); }
     }
 
+    public async Task<TargetDashboardDto> GetTargetDashboardAsync(
+        TargetDashboardSettings targetSettings,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(targetSettings);
+        await gate.WaitAsync(ct);
+        try
+        {
+            if (state.Locked && (!EvaluatePolicy(state, clock.UtcNow).Effective.Restricted || IsExpiredSimulatedTimer(clock.UtcNow)) && !(recoveryRequired && state.SchemaVersion == 2))
+            {
+                try { await ExpireCoreAsync(); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogError(exception, "Unable to persist expiration during target dashboard check");
+                }
+            }
+
+            return BuildTargetDashboardUnlocked(targetSettings);
+        }
+        finally { gate.Release(); }
+    }
+
+    public async Task<TargetSelfLockResponse> SelfLockAsync(
+        int minutes,
+        string? reason,
+        TargetDashboardSettings targetSettings,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(targetSettings);
+
+        if (!targetSettings.Enabled || !targetSettings.AllowSelfLock)
+            throw new EnforcementException("Self-lock is disabled by administrator policy.");
+
+        var minMinutes = Math.Clamp(
+            targetSettings.SelfLockMinMinutes,
+            TargetDashboardSettings.MinAllowedDurationMinutes,
+            TargetDashboardSettings.MaxAllowedDurationMinutes);
+        var maxMinutes = Math.Clamp(
+            targetSettings.SelfLockMaxMinutes,
+            minMinutes,
+            TargetDashboardSettings.MaxAllowedDurationMinutes);
+
+        if (minutes < minMinutes || minutes > maxMinutes)
+            throw new ArgumentOutOfRangeException(
+                nameof(minutes),
+                $"Self-lock duration must be between {minMinutes} and {maxMinutes} minutes.");
+
+        await gate.WaitAsync(ct);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            if (state.Locked && (!EvaluatePolicy(state, clock.UtcNow).Effective.Restricted || IsExpiredSimulatedTimer(clock.UtcNow)) && !(recoveryRequired && state.SchemaVersion == 2))
+                await ExpireCoreAsync();
+
+            if (settings.Enabled && (recoveryRequired || state.IsCorrupt || state.RecoveryRequired || state.DisablePending))
+                throw new EnforcementException("Administrator recovery is required before a self-lock can be applied.");
+
+            var auditReason = BuildSelfLockAuditReason(reason);
+
+            if (state.Locked || HasAccountObligation)
+            {
+                if (recoveryRequired || state.IsCorrupt || state.RecoveryRequired || state.DisablePending)
+                    throw new EnforcementException("Administrator recovery is required before extending a lock.");
+
+                var now = clock.UtcNow;
+                var requestedUntil = now.AddMinutes(minutes);
+                var maxUntil = now.AddMinutes(MaxTotalRemainingMinutes);
+                if (requestedUntil > maxUntil)
+                    requestedUntil = maxUntil;
+
+                DateTimeOffset? existingUntil;
+                if (state.LockUntilUtc is { } storedUntil && storedUntil > DateTimeOffset.UnixEpoch)
+                {
+                    existingUntil = storedUntil;
+                }
+                else
+                {
+                    var (effective, _) = EvaluatePolicy(state, now);
+                    if (effective.Restricted && effective.UntilUtc is null)
+                        throw new EnforcementException("An active lock with a later end time is already in place. Self-lock cannot shorten an active lock.");
+                    existingUntil = effective.UntilUtc ?? state.LockUntilUtc;
+                }
+
+                if (existingUntil is null || requestedUntil <= existingUntil.Value)
+                    throw new EnforcementException("An active lock with a later end time is already in place. Self-lock cannot shorten an active lock.");
+
+                await SaveAsync(state with { LockUntilUtc = requestedUntil });
+                audit.Record(SecurityEvent.LockAccepted, auditReason);
+                await RecordSelfLockBestEffortAsync(minutes);
+                return BuildSelfLockResponseUnlocked(accepted: true, message: $"Active lock extended to {minutes} minutes from now.");
+            }
+
+            if (graceDeadlineUtc is { } existingGrace)
+            {
+                var remainingGrace = (int)Math.Ceiling((existingGrace - clock.UtcNow).TotalSeconds);
+                if (remainingGrace > 0)
+                {
+                    if (pendingManualLockMinutes is int pending && minutes <= pending)
+                        throw new EnforcementException("An active lock with a later end time is already in place. Self-lock cannot shorten an active lock.");
+
+                    pendingManualLockMinutes = minutes;
+                    audit.Record(SecurityEvent.LockAccepted, auditReason);
+                    await RecordSelfLockBestEffortAsync(minutes);
+                    return BuildSelfLockResponseUnlocked(accepted: true, message: $"Locking in {remainingGrace} seconds. Save your work now.");
+                }
+            }
+
+            var effectiveMinutes = pendingManualLockMinutes is int pendingExpired && pendingExpired > minutes
+                ? pendingExpired
+                : minutes;
+
+            if (!settings.Enabled)
+            {
+                await SaveAsync(new LockState(1, true, clock.UtcNow.AddMinutes(effectiveMinutes))
+                    { RecoveryRequired = recoveryRequired });
+                ClearGrace();
+                audit.Record(SecurityEvent.LockAccepted, auditReason);
+                await RecordSelfLockBestEffortAsync(minutes);
+                return BuildSelfLockResponseUnlocked(accepted: true, message: $"Self-lock active for {effectiveMinutes} minutes.");
+            }
+
+            var target = ValidateTarget(requireEnabled: true);
+            if (settings.DryRun)
+            {
+                LogDryRun(target);
+                var simulated = new LockState(2, true, clock.UtcNow.AddMinutes(effectiveMinutes))
+                {
+                    TargetUsername = target.Username,
+                    TargetSid = target.Sid,
+                    SimulatedEnforcement = true
+                };
+                await SaveAsync(simulated);
+                ClearGrace();
+                audit.Record(SecurityEvent.LockAccepted, auditReason);
+                await RecordSelfLockBestEffortAsync(minutes);
+                return BuildSelfLockResponseUnlocked(accepted: true, message: $"Self-lock (dry-run) active for {effectiveMinutes} minutes.");
+            }
+
+            var configuredSelfLockGrace = Math.Clamp(
+                targetSettings.SelfLockGraceSeconds,
+                TargetDashboardSettings.MinGraceSeconds,
+                TargetDashboardSettings.MaxGraceSeconds);
+            var effectiveGraceSeconds = gracePeriodSeconds > 0
+                ? Math.Min(gracePeriodSeconds, configuredSelfLockGrace)
+                : configuredSelfLockGrace;
+
+            if (effectiveGraceSeconds > 0 && graceDeadlineUtc is null && HasActiveTargetSession(target))
+            {
+                graceDeadlineUtc = clock.UtcNow.AddSeconds(effectiveGraceSeconds);
+                pendingManualLockMinutes = effectiveMinutes;
+                NotifyGrace(target, effectiveGraceSeconds);
+                audit.Record(SecurityEvent.LockAccepted, auditReason);
+                await RecordSelfLockBestEffortAsync(minutes);
+                return BuildSelfLockResponseUnlocked(
+                    accepted: true,
+                    message: $"Locking in {effectiveGraceSeconds} seconds. Save your work now.");
+            }
+
+            var next = new LockState(2, true, clock.UtcNow.AddMinutes(effectiveMinutes))
+            {
+                TargetUsername = target.Username,
+                TargetSid = target.Sid,
+                DisablePending = true
+            };
+            await SaveAsync(next);
+            ClearGrace();
+            await DisableAndRecordAsync();
+            audit.Record(SecurityEvent.LockAccepted, auditReason);
+            await RecordSelfLockBestEffortAsync(minutes);
+            await LogOffTargetSessionsAsync();
+            return BuildSelfLockResponseUnlocked(accepted: true, message: $"Self-lock active for {effectiveMinutes} minutes.");
+        }
+        catch (Exception exception) when (IsAccountFailure(exception))
+        {
+            logger.LogError(exception, "Target self-lock enforcement failed for configured target {Target}", settings.TargetUsername);
+            if (exception is EnforcementException) throw;
+            throw new EnforcementException("Account validation or enforcement failed. Check the service log.", exception);
+        }
+        finally { gate.Release(); }
+    }
+
     public async Task ExpireAsync(CancellationToken cancellationToken = default)
     {
         await gate.WaitAsync(cancellationToken);
@@ -861,6 +1042,159 @@ public sealed class LockManager : IDisposable
             cache[mask] = list.ToArray();
         }
         return cache;
+    }
+
+    private TargetDashboardDto BuildTargetDashboardUnlocked(TargetDashboardSettings targetSettings)
+    {
+        var now = clock.UtcNow;
+        var (decision, _) = EvaluatePolicy(state, now);
+        var locked = decision.Restricted || HasAccountObligation;
+        var remaining = decision.UntilUtc is { } until
+            ? Math.Max(0, (long)Math.Ceiling((until - now).TotalSeconds))
+            : 0;
+        var targetConfigured = AccountSafety.IsLocalUsername(settings.TargetUsername);
+        var targetUsername = settings.Enabled && targetConfigured ? settings.TargetUsername : null;
+        var graceActive = graceDeadlineUtc.HasValue;
+        var graceRemaining = graceDeadlineUtc is { } deadline
+            ? (int)Math.Max(0, Math.Ceiling((deadline - now).TotalSeconds))
+            : 0;
+
+        var schedule = usage.ScheduleConfig;
+        var scheduleDecision = SchedulePolicyEvaluator.Evaluate(schedule, now);
+        var (nextStartUtc, nextLabel) = SchedulePolicyEvaluator.GetNextRestrictedWindow(schedule, now);
+        IReadOnlyList<TargetScheduleWindowDto> weeklySchedule = schedule.Enabled && schedule.RestrictedWindows is { Count: > 0 }
+            ? schedule.RestrictedWindows
+                .Select(w => new TargetScheduleWindowDto(w.Day.ToString(), w.StartTime, w.EndTime))
+                .ToArray()
+            : [];
+
+        var quotaSummary = usage.GetSummary(now);
+        var stats = usage.GetTargetStats(now);
+        var selfLockAllowed = targetSettings.Enabled && targetSettings.AllowSelfLock && !(settings.Enabled && recoveryRequired);
+
+        string statusMessage;
+        if (settings.Enabled && recoveryRequired)
+        {
+            statusMessage = "Administrator attention is required before locks can be changed.";
+        }
+        else if (graceActive)
+        {
+            statusMessage = $"Account will lock in {graceRemaining} seconds. Save your work now.";
+        }
+        else if (locked)
+        {
+            statusMessage = decision.Source switch
+            {
+                RestrictionKind.ScheduledRestriction => "Access is paused by the scheduled focus window.",
+                RestrictionKind.DailyAllowance => "Today's daily screen-time limit has been reached.",
+                _ => "Focus lock is active."
+            };
+        }
+        else if (quotaSummary.Enabled)
+        {
+            statusMessage = $"You have {stats.RemainingMinutesToday} minutes of screen time remaining today.";
+        }
+        else if (nextLabel is not null)
+        {
+            statusMessage = $"Next scheduled focus window: {nextLabel}.";
+        }
+        else
+        {
+            statusMessage = "Unlocked and ready.";
+        }
+
+        return new TargetDashboardDto(
+            Environment.MachineName,
+            targetUsername,
+            locked,
+            decision.UntilUtc,
+            remaining,
+            graceActive,
+            graceRemaining,
+            selfLockAllowed,
+            targetSettings.SelfLockMinMinutes,
+            targetSettings.SelfLockMaxMinutes,
+            targetSettings.SelfLockGraceSeconds,
+            schedule.Enabled,
+            scheduleDecision.Restricted,
+            nextStartUtc,
+            nextLabel,
+            weeklySchedule,
+            quotaSummary,
+            stats,
+            statusMessage);
+    }
+
+    private TargetSelfLockResponse BuildSelfLockResponseUnlocked(bool accepted, string message)
+    {
+        var now = clock.UtcNow;
+        var (decision, _) = EvaluatePolicy(state, now);
+        var locked = decision.Restricted || HasAccountObligation;
+        var remaining = decision.UntilUtc is { } until
+            ? Math.Max(0, (long)Math.Ceiling((until - now).TotalSeconds))
+            : 0;
+        var graceActive = graceDeadlineUtc.HasValue;
+        var graceRemaining = graceDeadlineUtc is { } deadline
+            ? (int)Math.Max(0, Math.Ceiling((deadline - now).TotalSeconds))
+            : 0;
+
+        return new TargetSelfLockResponse(
+            accepted,
+            locked,
+            graceActive,
+            graceRemaining,
+            decision.UntilUtc,
+            remaining,
+            message);
+    }
+
+    private async Task RecordSelfLockBestEffortAsync(int minutes)
+    {
+        try
+        {
+            await usage.RecordSelfLockAsync(minutes, CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning(ex, "Unable to persist self-lock stats; lock remains active");
+        }
+    }
+
+    private static string BuildSelfLockAuditReason(string? reason)
+    {
+        var sanitized = SanitizeReason(reason);
+        return sanitized.Length == 0 ? "SelfLock" : $"SelfLock:{sanitized}";
+    }
+
+    internal static string SanitizeReason(string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+            return string.Empty;
+
+        Span<char> buffer = stackalloc char[32];
+        var len = 0;
+        var prevWasSpace = true;
+        foreach (var ch in reason)
+        {
+            if (len >= buffer.Length)
+                break;
+
+            if (char.IsAsciiLetterOrDigit(ch))
+            {
+                buffer[len++] = ch;
+                prevWasSpace = false;
+            }
+            else if (ch == ' ' && !prevWasSpace)
+            {
+                buffer[len++] = ' ';
+                prevWasSpace = true;
+            }
+        }
+
+        while (len > 0 && buffer[len - 1] == ' ')
+            len--;
+
+        return len == 0 ? string.Empty : new string(buffer[..len]);
     }
 
     public void Dispose()
