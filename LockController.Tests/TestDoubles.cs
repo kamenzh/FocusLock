@@ -29,6 +29,10 @@ internal sealed class FakeFocusLockClient : IFocusLockClient
     public Func<DailyQuotaConfig, CancellationToken, Task<DailyQuotaStatus>>? OnSaveQuota { get; set; }
     public Func<int, CancellationToken, Task<DailyQuotaStatus>>? OnGrantBonus { get; set; }
     public Func<CancellationToken, Task<AuditLogResponse>>? OnGetAudit { get; set; }
+    public Func<CancellationToken, Task<FamilyMemberListResponse>>? OnGetFamilyMembers { get; set; }
+    public Func<string, string, CancellationToken, Task<FamilyInviteResponse>>? OnCreateFamilyMember { get; set; }
+    public Func<string, CancellationToken, Task<FamilyInviteResponse>>? OnReissueFamilyInvite { get; set; }
+    public Func<string, CancellationToken, Task<ApiResult>>? OnRevokeFamilyMember { get; set; }
 
     public List<(int Minutes, bool Immediate)> LockCalls { get; } = [];
     public List<int> ExtendCalls { get; } = [];
@@ -36,6 +40,9 @@ internal sealed class FakeFocusLockClient : IFocusLockClient
     public List<SchedulePolicyConfig> SavedSchedules { get; } = [];
     public List<DailyQuotaConfig> SavedQuotas { get; } = [];
     public List<int> GrantedBonusMinutes { get; } = [];
+    public List<(string DisplayName, string Role)> CreatedFamilyMembers { get; } = [];
+    public List<string> ReissuedFamilyMemberIds { get; } = [];
+    public List<string> RevokedFamilyMemberIds { get; } = [];
 
     public Task<LockStatus> GetStatusAsync(CancellationToken ct = default) => OnGetStatus(ct);
 
@@ -113,6 +120,63 @@ internal sealed class FakeFocusLockClient : IFocusLockClient
         OnGetAudit is not null
             ? OnGetAudit(ct)
             : Task.FromResult(new AuditLogResponse(true, 0, null, []));
+
+    public Task<FamilyMemberListResponse> GetFamilyMembersAsync(CancellationToken ct = default) =>
+        OnGetFamilyMembers is not null
+            ? OnGetFamilyMembers(ct)
+            : Task.FromResult(new FamilyMemberListResponse([], FamilyPortalEnabled: true, FamilyHttpsPort: 42833, SuggestedHost: "192.168.1.50"));
+
+    public Task<FamilyInviteResponse> CreateFamilyMemberAsync(string displayName, string role, CancellationToken ct = default)
+    {
+        CreatedFamilyMembers.Add((displayName, role));
+        if (OnCreateFamilyMember is not null)
+            return OnCreateFamilyMember(displayName, role, ct);
+
+        var now = DateTimeOffset.UtcNow;
+        var member = new FamilyMemberDto(
+            Id: $"mem-{CreatedFamilyMembers.Count}",
+            DisplayName: displayName,
+            Role: role,
+            CreatedUtc: now,
+            LastSeenUtc: null,
+            Revoked: false,
+            RevokedUtc: null);
+        return Task.FromResult(new FamilyInviteResponse(
+            member,
+            PairingCode: "FL-ABCD-EFGH",
+            ExpiresUtc: now.AddMinutes(5),
+            PairPath: "/app?pair=FL-ABCD-EFGH"));
+    }
+
+    public Task<FamilyInviteResponse> ReissueFamilyInviteAsync(string memberId, CancellationToken ct = default)
+    {
+        ReissuedFamilyMemberIds.Add(memberId);
+        if (OnReissueFamilyInvite is not null)
+            return OnReissueFamilyInvite(memberId, ct);
+
+        var now = DateTimeOffset.UtcNow;
+        var member = new FamilyMemberDto(
+            Id: memberId,
+            DisplayName: "Member",
+            Role: FamilyRoles.Parent,
+            CreatedUtc: now.AddDays(-1),
+            LastSeenUtc: now.AddMinutes(-10),
+            Revoked: false,
+            RevokedUtc: null);
+        return Task.FromResult(new FamilyInviteResponse(
+            member,
+            PairingCode: "FL-9999-8888",
+            ExpiresUtc: now.AddMinutes(5),
+            PairPath: "/app?pair=FL-9999-8888"));
+    }
+
+    public Task<ApiResult> RevokeFamilyMemberAsync(string memberId, CancellationToken ct = default)
+    {
+        RevokedFamilyMemberIds.Add(memberId);
+        return OnRevokeFamilyMember is not null
+            ? OnRevokeFamilyMember(memberId, ct)
+            : Task.FromResult(new ApiResult(true, "Member revoked."));
+    }
 }
 
 internal sealed class FakeFocusLockClientSession(ControllerProfile profile, IFocusLockClient client) : IFocusLockClientSession
@@ -149,8 +213,10 @@ internal sealed class FakeDialogService : IDialogService
 {
     public bool LockConfirmationResult { get; set; } = true;
     public bool UnlockConfirmationResult { get; set; } = true;
+    public bool RevokeConfirmationResult { get; set; } = true;
     public List<(LockStatus Status, int Minutes, bool Immediate)> LockPrompts { get; } = [];
     public List<string> UnlockPrompts { get; } = [];
+    public List<(string DisplayName, string Role)> RevokePrompts { get; } = [];
 
     public bool ConfirmLock(LockStatus status, int minutes, bool immediate)
     {
@@ -162,6 +228,12 @@ internal sealed class FakeDialogService : IDialogService
     {
         UnlockPrompts.Add(targetDisplay);
         return UnlockConfirmationResult;
+    }
+
+    public bool ConfirmRevokeFamilyMember(string displayName, string role)
+    {
+        RevokePrompts.Add((displayName, role));
+        return RevokeConfirmationResult;
     }
 }
 

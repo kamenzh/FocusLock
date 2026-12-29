@@ -97,7 +97,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
         IDialogService dialogService,
         IThemeService themeService,
         TimeProvider? timeProvider = null,
-        Action<Action>? dispatchToUi = null)
+        Action<Action>? dispatchToUi = null,
+        Action<string>? copyToClipboard = null)
     {
         this.settings = settings ?? throw new ArgumentNullException(nameof(settings));
         this.clientFactory = clientFactory ?? throw new ArgumentNullException(nameof(clientFactory));
@@ -134,6 +135,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
             HandleSubViewApiFailure,
             this.dispatchToUi,
             GetRequestVersion);
+        Family = new FamilyViewModel(
+            GetActiveClient,
+            () => SelectedProfile,
+            GetProfileCancellationToken,
+            this.dialogService,
+            HandleSubViewApiFailure,
+            this.dispatchToUi,
+            this.timeProvider,
+            GetRequestVersion,
+            copyToClipboard);
 
         SelectPresetCommand = new RelayCommand(SelectPreset);
         LockCommand = new AsyncRelayCommand(_ => LockAsync(), _ => CanLock, HandleUnexpectedError);
@@ -150,6 +161,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
     public ScheduleViewModel Schedule { get; }
     public QuotaViewModel Quota { get; }
     public AuditViewModel Audit { get; }
+    public FamilyViewModel Family { get; }
 
     public ObservableCollection<ControllerProfile> Profiles { get; } = [];
     public ObservableCollection<string> ActiveRestrictions { get; } = [];
@@ -555,6 +567,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
 
     public void UpdateCountdownTick()
     {
+        Family.UpdateInviteCountdownTick();
+
         var now = timeProvider.GetUtcNow();
         if (lastStatus is null || !IsConnected)
         {
@@ -696,6 +710,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
             var active = settings.ResolveActiveProfile(effective);
             selectedProfile = active;
             OnPropertyChanged(nameof(SelectedProfile));
+            Family.RefreshPortalSummary();
             ActivateProfileSession(active, disposeOldOffUiThread: false);
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or CryptographicException)
@@ -720,6 +735,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
         Schedule.Reset();
         Quota.Reset();
         Audit.Reset();
+        Family.Reset();
         ClearBanner();
 
         ActivateProfileSession(profile, disposeOldOffUiThread: true);
@@ -1177,6 +1193,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
                 case 3 when !Audit.HasLoaded:
                     await Audit.LoadAsync(profileToken);
                     break;
+                case 4 when !Family.HasLoaded:
+                    await Family.LoadAsync(profileToken);
+                    break;
             }
         }
         catch (OperationCanceledException) when (profileToken.IsCancellationRequested || version != Volatile.Read(ref requestVersion)) { }
@@ -1208,6 +1227,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable, IDisposa
                 break;
             case 3:
                 await Audit.LoadAsync(profileToken);
+                break;
+            case 4:
+                await Family.LoadAsync(profileToken);
                 break;
         }
     }

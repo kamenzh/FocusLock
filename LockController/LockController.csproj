@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <None Update="appsettings.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <PackageReference Include="QRCoder" Version="1.6.0" />
     <ProjectReference Include="..\Shared\Shared.csproj" />
   </ItemGroup>
 
