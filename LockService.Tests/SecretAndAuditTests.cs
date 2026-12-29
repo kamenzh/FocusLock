@@ -154,8 +154,101 @@ public sealed class SecretAndAuditTests : IDisposable
         using var entry = JsonDocument.Parse(lines[0]);
         Assert.Equal(clock.UtcNow, entry.RootElement.GetProperty("timestampUtc").GetDateTimeOffset());
         Assert.Equal("AuthenticationRejected", entry.RootElement.GetProperty("event").GetString());
-        Assert.Equal(new[] { "timestampUtc", "event", "reasonCode" }, entry.RootElement.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(1, entry.RootElement.GetProperty("sequence").GetInt64());
+        Assert.Equal(FileSecurityAudit.GenesisHash, entry.RootElement.GetProperty("previousHash").GetString());
+        var expectedHash = FileSecurityAudit.ComputeEntryHash(1, clock.UtcNow, "AuthenticationRejected", "Signature", FileSecurityAudit.GenesisHash);
+        Assert.Equal(expectedHash, entry.RootElement.GetProperty("entryHash").GetString());
+        Assert.Equal(
+            new[] { "timestampUtc", "event", "reasonCode", "sequence", "previousHash", "entryHash" },
+            entry.RootElement.EnumerateObject().Select(p => p.Name));
         Assert.DoesNotContain("X-FocusLock", string.Join("", lines));
+    }
+
+    [Fact]
+    public void AuditHashChainVerifiesContinuityAcrossRestartsAndSeparateStateChain()
+    {
+        var clock = new SecurityTestClock();
+        var settings = new ServiceSettings { StateDirectory = directory };
+        var first = new FileSecurityAudit(clock, settings, NullLogger<FileSecurityAudit>.Instance);
+        first.Record(SecurityEvent.LockAccepted, "Enforced");
+        clock.UtcNow += TimeSpan.FromSeconds(5);
+        first.Record(SecurityEvent.AccountDisabled);
+
+        // Simulate service restart with a fresh FileSecurityAudit instance over the same directory.
+        var restarted = new FileSecurityAudit(clock, settings, NullLogger<FileSecurityAudit>.Instance);
+        clock.UtcNow += TimeSpan.FromSeconds(10);
+        restarted.Record(SecurityEvent.UnlockAccepted, "EarlyUnlock");
+        clock.UtcNow += TimeSpan.FromSeconds(1);
+        restarted.Record(SecurityEvent.AccountEnabled);
+
+        var verified = restarted.ReadAndVerify(100);
+        Assert.True(verified.ChainValid);
+        Assert.Equal(4, verified.VerifiedEntries);
+        Assert.Null(verified.BrokenAtIndex);
+        Assert.Equal(4, verified.Entries.Count);
+        // Newest first.
+        Assert.Equal(4, verified.Entries[0].Sequence);
+        Assert.Equal("AccountEnabled", verified.Entries[0].Event);
+        Assert.Equal(1, verified.Entries[3].Sequence);
+        Assert.Equal(FileSecurityAudit.GenesisHash, verified.Entries[3].PreviousHash);
+        Assert.Equal(verified.Entries[2].PreviousHash, verified.Entries[3].EntryHash);
+        Assert.Equal(verified.Entries[1].PreviousHash, verified.Entries[2].EntryHash);
+        Assert.Equal(verified.Entries[0].PreviousHash, verified.Entries[1].EntryHash);
+
+        // Verify state-audit.jsonl also resumed its own hash chain across restart.
+        var stateLines = File.ReadAllLines(Path.Combine(directory, "audit", "state-audit.jsonl"));
+        Assert.Equal(4, stateLines.Length);
+        using var line3 = JsonDocument.Parse(stateLines[2]);
+        using var line4 = JsonDocument.Parse(stateLines[3]);
+        Assert.Equal(3, line3.RootElement.GetProperty("sequence").GetInt64());
+        Assert.Equal(4, line4.RootElement.GetProperty("sequence").GetInt64());
+        Assert.Equal(line3.RootElement.GetProperty("entryHash").GetString(), line4.RootElement.GetProperty("previousHash").GetString());
+    }
+
+    [Theory]
+    [InlineData("modifyEvent")]
+    [InlineData("modifyTimestamp")]
+    [InlineData("deleteMiddle")]
+    [InlineData("deleteFirst")]
+    public void AuditVerificationDetectsTamperingAtExactIndex(string mode)
+    {
+        var clock = new SecurityTestClock();
+        var settings = new ServiceSettings { StateDirectory = directory };
+        var log = new FileSecurityAudit(clock, settings, NullLogger<FileSecurityAudit>.Instance);
+        log.Record(SecurityEvent.LockAccepted, "Enforced");
+        clock.UtcNow += TimeSpan.FromSeconds(2);
+        log.Record(SecurityEvent.AccountDisabled);
+        clock.UtcNow += TimeSpan.FromSeconds(2);
+        log.Record(SecurityEvent.UnlockAccepted, "EarlyUnlock");
+
+        var path = Path.Combine(directory, "audit", "security-audit.jsonl");
+        var lines = File.ReadAllLines(path).ToList();
+        int expectedBrokenIndex;
+        switch (mode)
+        {
+            case "modifyEvent":
+                lines[1] = lines[1].Replace("\"AccountDisabled\"", "\"TimerExpired\"", StringComparison.Ordinal);
+                expectedBrokenIndex = 1;
+                break;
+            case "modifyTimestamp":
+                lines[0] = lines[0].Replace("2026-", "2027-", StringComparison.Ordinal);
+                expectedBrokenIndex = 0;
+                break;
+            case "deleteMiddle":
+                lines.RemoveAt(1);
+                expectedBrokenIndex = 1;
+                break;
+            default:
+                lines.RemoveAt(0);
+                expectedBrokenIndex = 0;
+                break;
+        }
+        File.WriteAllLines(path, lines);
+
+        var result = log.ReadAndVerify(100);
+        Assert.False(result.ChainValid);
+        Assert.Equal(expectedBrokenIndex, result.BrokenAtIndex);
+        Assert.Equal(expectedBrokenIndex, result.VerifiedEntries);
     }
 
     [Fact]
