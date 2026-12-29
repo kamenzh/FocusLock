@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using FocusLock.Security;
 using LockService;
@@ -352,6 +353,7 @@ public sealed class LanAndWebAppTests
         Assert.Equal("application/javascript", swResponse.Content.Headers.ContentType?.MediaType);
         AssertStrictSecurityHeaders(swResponse);
         Assert.Equal("no-cache", swResponse.Headers.CacheControl?.ToString());
+        Assert.Equal("/app", Assert.Single(swResponse.Headers.GetValues("Service-Worker-Allowed")));
 
         var swJs = await swResponse.Content.ReadAsStringAsync();
         Assert.Contains("/api/", swJs, StringComparison.Ordinal);
@@ -383,9 +385,63 @@ public sealed class LanAndWebAppTests
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 
+    [Fact]
+    public void WebAppCspAllowsSameOriginWorkersAndIndexHtmlAvoidsSvgClassNameAssignment()
+    {
+        Assert.Contains("worker-src 'self'", WebAppEndpoints.ContentSecurityPolicy, StringComparison.Ordinal);
+
+        var html = WebAppAssets.IndexHtml;
+        var scriptMatch = Regex.Match(html, "<script>([\\s\\S]*?)</script>", RegexOptions.Singleline);
+        Assert.True(scriptMatch.Success, "Expected inline <script> block in WebAppAssets.IndexHtml.");
+        var script = scriptMatch.Groups[1].Value;
+
+        // Finding #5: SVG elements expose SVGAnimatedString for .className, so assigning .className throws.
+        Assert.DoesNotMatch(new Regex(@"\b(?:circle|ringProgress|svg)\s*\.\s*className\s*="), script);
+        Assert.Contains("circle.setAttribute('class', 'ring-progress unlocked')", script, StringComparison.Ordinal);
+        Assert.Contains("circle.setAttribute('class', 'ring-progress grace')", script, StringComparison.Ordinal);
+        Assert.Contains("circle.setAttribute('class', 'ring-progress locked')", script, StringComparison.Ordinal);
+
+        // Finding #19: service worker registration keeps scope '/app' and surfaces failure instead of silently swallowing.
+        Assert.Contains("navigator.serviceWorker.register('/app/sw.js', { scope: '/app' })", script, StringComparison.Ordinal);
+        Assert.DoesNotContain(".register('/app/sw.js', { scope: '/app' }).catch(() => {})", script, StringComparison.Ordinal);
+        Assert.Contains("console.warn('FocusLock service worker registration failed:'", script, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WebAppIndexHtmlHandlesHttp429BeforeSignatureCheckAndPreservesScheduleDraftEdits()
+    {
+        var html = WebAppAssets.IndexHtml;
+        var scriptMatch = Regex.Match(html, "<script>([\\s\\S]*?)</script>", RegexOptions.Singleline);
+        Assert.True(scriptMatch.Success, "Expected inline <script> block in WebAppAssets.IndexHtml.");
+        var script = scriptMatch.Groups[1].Value;
+
+        // Finding #18: HTTP 429 must be handled BEFORE reading/trusting body or requiring response signature.
+        var idx429 = script.IndexOf("if (response.status === 429)", StringComparison.Ordinal);
+        var idxAuth = script.IndexOf("if (response.status === 401 || response.status === 403)", StringComparison.Ordinal);
+        var idxBody = script.IndexOf("await response.arrayBuffer()", StringComparison.Ordinal);
+        var idxSig = script.IndexOf("response.headers.get('X-FocusLock-Response-Signature')", StringComparison.Ordinal);
+
+        Assert.True(idx429 >= 0, "Expected explicit 429 status check in signedApiRequest.");
+        Assert.True(idx429 < idxAuth, "429 check must occur before 401/403 authentication check.");
+        Assert.True(idx429 < idxBody, "429 check must occur before reading response body.");
+        Assert.True(idx429 < idxSig, "429 check must occur before requiring X-FocusLock-Response-Signature.");
+        Assert.Contains("class RateLimitError", script, StringComparison.Ordinal);
+        Assert.Contains("scheduleNextPoll(nextDelayMs)", script, StringComparison.Ordinal);
+        Assert.Contains("err.isRateLimit", script, StringComparison.Ordinal);
+
+        // Finding #14: schedule enabled checkbox and timezone input immediately sync into in-memory draft model.
+        Assert.Contains("$('scheduleEnabledChk').addEventListener('change'", script, StringComparison.Ordinal);
+        Assert.Contains("state.schedule.enabled = !!e.target.checked", script, StringComparison.Ordinal);
+        Assert.Contains("$('scheduleTzInput').addEventListener('input'", script, StringComparison.Ordinal);
+        Assert.Contains("state.schedule.timeZoneId = e.target.value", script, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("scripts\\New-FocusLockLanCerts.ps1")]
     [InlineData("scripts\\Set-FocusLockFirewall.ps1")]
+    [InlineData("scripts\\Install-FocusLockService.ps1")]
+    [InlineData("scripts\\Uninstall-FocusLockService.ps1")]
+    [InlineData("scripts\\Recover-TargetAccount.ps1")]
     public void PowerShellScriptsHaveZeroSyntaxParseErrors(string relativeScriptPath)
     {
         var repoRoot = FindRepoRoot();
