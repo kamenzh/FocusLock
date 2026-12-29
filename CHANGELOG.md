@@ -4,6 +4,22 @@ All notable changes to FocusLock are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-29
+
+### Added
+- **Target Self-Dashboard (`FocusLock.Companion`)**: Zero-privilege Cyan/Emerald Fluent WPF desktop + system tray app for the target user featuring live daily remaining-time display, upcoming bedtime countdown, pre-lockout grace warning takeover (auto-switching to tab 0), voluntary self-lock presets & confirmation dialog, 4 personal stat cards (used today, 7-day average, under-limit streak, self-locks completed), 14-day screen-time bar chart, weekly schedule view, and once-per-day 15m/5m low-time tray alerts.
+- **Loopback-Only Target API (`/api/target/*`)**: Least-privilege `GET /api/target/dashboard` and `POST /api/target/self-lock` strictly blocked (`403`) over LAN/HTTPS, tracking durable self-lock counts & minutes in `policies.json` while forbidding unlocking, shortening active locks, or modifying policies.
+- **Companion Installer (`scripts/Install-FocusLockCompanion.ps1`)**: Admin installer staging `FocusLock.Companion` into `%ProgramFiles%\FocusLock\Companion` with hardened read-only ACLs for Standard users and automatic login tray startup shortcut.
+- **Multi-Member Family Phone Pairing & RBAC**: DPAPI-encrypted `FamilyMemberStore` with per-member 256-bit HMAC keys (`X-FocusLock-Member`), role-based permissions (`Admin`, `Parent`, `Locker`) with HMAC-signed `403 Forbidden` responses, single-use 5-minute `FL-XXXX-XXXX` pairing codes (`POST /api/family/pair`), key rotation on re-issue, instant permanent revocation, opt-in Family HTTPS port (`Lan:FamilyHttpsPort = 42833`) eliminating `.pfx` friction on phones, and hardened public DER CA download (`GET /app/ca.cer`).
+- **Native-Feel Family Mobile Phone App (`/app`)**: Upgraded Mobile Web PWA with 1-tap QR auto-pairing (`?pair=...`), persistent sign-in, role-aware navigation & controls, guided iPhone/Android CA trust + Home Screen install modal, and full HMAC response verification (including signed `403`s).
+- **`LockController` "Family & Phones" Tab**: 5th dashboard tab with built-in crisp vector QR code generator (`QRCoder`), live 5-minute invite countdown, copyable pairing links/codes, member roster, re-issue QR, and 1-click revocation.
+- **Expanded Test Suite**: 450 automated tests passing across `LockService.Tests` (338), `LockController.Tests` (76), and `FocusLock.Companion.Tests` (36).
+
+### Fixed
+- Used `Microsoft Software Key Storage Provider` in `scripts/New-FocusLockLanCerts.ps1` to eliminate Windows 11 Smart Card prompts.
+- Set `Mode=OneWay` on WPF `ProgressBar.Value` bindings and overrode `ControllerProfile.ToString()` in `LockController`.
+- Updated `scripts/Set-FocusLockFirewall.ps1` to support `-FamilyPort` and always clean up/report the Family Portal firewall rule on `Disable` and `Status`.
+
 ## [1.0.0] - 2026-12-29
 
 ### Security & Hardening
